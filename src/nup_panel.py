@@ -4,12 +4,13 @@ import os, queue, subprocess, sys, threading, time
 import tkinter as tk
 from tkinter import ttk, filedialog, messagebox
 import engine, nup_tools as tools
+import nsp_artwork
 from artwork import ArtworkSelection, ARTWORK_FILETYPES, IMAGE_EXTENSIONS
 from crop_dialog import CropDialog
 from nup_format import PRESETS, KINDS, Archive
 from ui import BG,PANEL,TEXT,MUTED,Button,Entry,Check,Panel,Progress,ui_font,AmbientFrame,AmbientLabel
 
-OPERATIONS=('Folder → NUP','NSP → NUP','NUP → Folder','NUP → NSP','Inspect / Verify')
+OPERATIONS=('Folder → NUP','NSP → NUP','NUP → Folder','NUP → NSP','Inspect / Verify','NSP artwork')
 INCLUDE_GROUPS={'Base':(0,),'Updates':(1,),'DLC':(2,3)}
 
 def automatic_output(path,operation):
@@ -18,7 +19,7 @@ def automatic_output(path,operation):
     if source.name.lower() in ('exefs','romfs') and operation==OPERATIONS[0]:source=source.parent
     if operation==OPERATIONS[4]:return ''
     stem=source.name if operation==OPERATIONS[0] else source.stem
-    suffix='.nup' if operation in OPERATIONS[:2] else ('-NSP' if operation==OPERATIONS[3] else '-extracted')
+    suffix='.nup' if operation in OPERATIONS[:2] else ('-NSP' if operation==OPERATIONS[3] else ('-artwork.nsp' if operation==OPERATIONS[5] else '-extracted'))
     candidate=source.parent/(stem+suffix);number=2
     while candidate.exists():
         candidate=source.parent/(f'{stem} ({number})'+suffix);number+=1
@@ -56,8 +57,8 @@ class NupPanel(AmbientFrame):
         modes=AmbientFrame(self);modes.pack(fill='x',padx=20,pady=(0,10));self.op_buttons=[]
         for i,op in enumerate(OPERATIONS):
             modes.grid_columnconfigure(i,weight=1,uniform='modes')
-            button=Button(modes,op,lambda value=op:self.choose_operation(value),self.motion,width=120,height=39,quiet=True)
-            button.grid(row=0,column=i,sticky='ew',padx=(0,6) if i<4 else 0);self.op_buttons.append(button)
+            button=Button(modes,op,lambda value=op:self.choose_operation(value),self.motion,width=106,height=39,quiet=True)
+            button.grid(row=0,column=i,sticky='ew',padx=(0,6) if i<len(OPERATIONS)-1 else 0);self.op_buttons.append(button)
         area=AmbientFrame(self);area.pack(fill='both',expand=True,padx=20,pady=(0,12));self.area=area
         area.grid_columnconfigure(0,weight=1);area.grid_columnconfigure(1,minsize=310);area.grid_rowconfigure(1,weight=1)
         source=Panel(area,height=150,fluid_resize=True);source.grid(row=0,column=0,sticky='nsew',padx=(0,12),pady=(0,12));self.source_panel=source
@@ -149,7 +150,7 @@ class NupPanel(AmbientFrame):
         if self.busy:return
         self.operation.set(value);self.changed()
         path=Path(self.input.get()) if self.input.get().strip() else None
-        if path and ((value==OPERATIONS[0] and path.is_dir()) or (value==OPERATIONS[1] and path.suffix.lower()=='.nsp') or (value in OPERATIONS[2:] and path.suffix.lower()=='.nup')):self.scan()
+        if path and ((value==OPERATIONS[0] and path.is_dir()) or (value in (OPERATIONS[1],OPERATIONS[5]) and path.suffix.lower()=='.nsp') or (value in OPERATIONS[2:5] and path.suffix.lower()=='.nup')):self.scan()
     def choose_preset(self,value):self.preset.set(value);self.update_controls()
     def changed(self):
         if self.busy:return
@@ -162,7 +163,7 @@ class NupPanel(AmbientFrame):
             # Keep text and native editors steady while their viewport opens.
             # Moving both the row and its clipping edge caused visible judder.
             self.presentation_row.place_configure(y=0)
-        self.motion.to((id(self),'presentation'),self.reveal_height,104 if self.operation.get()==OPERATIONS[0] else 0,.42,step,
+        self.motion.to((id(self),'presentation'),self.reveal_height,104 if self.operation.get() in (OPERATIONS[0],OPERATIONS[5]) else 0,.42,step,
                        easing=lambda t:t*t*t*(t*(t*6-15)+10))
     def selected_kinds(self):
         available=self.available_kinds()
@@ -171,7 +172,7 @@ class NupPanel(AmbientFrame):
         return {KINDS.index(p['kind']) for p in self.catalog} if self.catalog_source==self.source_key() else set()
     def refresh_includes(self):
         available=self.available_kinds()
-        visible=bool(available) and self.operation.get()!=OPERATIONS[4]
+        visible=bool(available) and self.operation.get() not in OPERATIONS[4:]
         if visible:self.include_area.pack(fill='x',before=self.report)
         else:self.include_area.pack_forget()
         for col,((name,kinds),control) in enumerate(zip(INCLUDE_GROUPS.items(),self.include_checks)):
@@ -199,33 +200,35 @@ class NupPanel(AmbientFrame):
         self.large_check.configure(state='normal' if packing and not self.busy else 'disabled')
         self.snapshot_check.configure(state='normal' if folder and not self.busy and self.includes['Updates'].get() else 'disabled')
         for control in self.include_checks:control.configure(state='disabled' if self.busy or self.operation.get()==OPERATIONS[4] else 'normal')
-        for control in (self.title_entry,self.art_button,self.clear_art_button):control.configure(state='normal' if folder and not self.busy else 'disabled')
+        self.title_entry.configure(state='normal' if folder and not self.busy else 'disabled')
+        for control in (self.art_button,self.clear_art_button):control.configure(state='normal' if (folder or self.operation.get()==OPERATIONS[5]) and not self.busy else 'disabled')
     def pick_staging(self):
         if self.busy:return
         path=filedialog.askdirectory(parent=self,title='Choose temporary storage folder (SSD recommended)',mustexist=True)
         if path:self.staging_dir.set(path)
     def pick_input(self):
         if self.operation.get()==OPERATIONS[0]:path=filedialog.askdirectory(parent=self,title='Choose extracted game or base/updates/dlc bundle')
-        else:path=filedialog.askopenfilename(parent=self,title='Choose package',filetypes=[('NSP packages','*.nsp')] if self.operation.get()==OPERATIONS[1] else [('NUP archives','*.nup')])
+        else:path=filedialog.askopenfilename(parent=self,title='Choose package',filetypes=[('NSP packages','*.nsp')] if self.operation.get() in (OPERATIONS[1],OPERATIONS[5]) else [('NUP archives','*.nup')])
         if path:self.input.set(path);self.scan()
     def receive_drop(self,path):
         if self.busy or self._art_editor is not None:return
         path=Path(path)
         if path.suffix.lower() in IMAGE_EXTENSIONS:
-            if self.operation.get()==OPERATIONS[0]:self.set_art(path)
-            else:self.status.set('Artwork is available for Folder → NUP.')
+            if self.operation.get() in (OPERATIONS[0],OPERATIONS[5]):self.set_art(path)
+            else:self.status.set('Artwork is available for Folder → NUP and NSP artwork.')
             return
         if path.is_dir():self.operation.set(OPERATIONS[0])
-        elif path.suffix.lower()=='.nsp':self.operation.set(OPERATIONS[1])
+        elif path.suffix.lower()=='.nsp':
+            if self.operation.get()!=OPERATIONS[5]:self.operation.set(OPERATIONS[1])
         elif path.suffix.lower()=='.nup':
-            if self.operation.get() not in OPERATIONS[2:]:self.operation.set(OPERATIONS[4])
+            if self.operation.get() not in OPERATIONS[2:5]:self.operation.set(OPERATIONS[4])
         else:self.status.set('Drop an extracted folder, .nsp or .nup.');return
         self.input.set(str(path));self.changed();self.scan()
     def pick_art(self):
         if self.busy or self._art_editor is not None:return
         if self.art_selection:self.set_art(self.art_selection.path,self.art_selection)
         else:
-            path=filedialog.askopenfilename(parent=self,title='Choose NUP artwork',filetypes=ARTWORK_FILETYPES)
+            path=filedialog.askopenfilename(parent=self,title='Choose artwork',filetypes=ARTWORK_FILETYPES)
             if path:self.set_art(Path(path))
     def set_art(self,path,selection=None):
         try:
@@ -266,6 +269,7 @@ class NupPanel(AmbientFrame):
                 return {'packages_info':[{'index':i,'title_id':f'{p.title_id:016X}','kind':KINDS[p.kind],'version':p.version,'files':len(p.files)} for i,p in enumerate(packages)],'uncompressed':sum(s.size for p in packages for s in p.files.values()),'_prepared':prepared}
             if op==OPERATIONS[1]:
                 with tools.nsp_packages(path,self.cancel_event,notify,deep=False) as packages:return {'packages_info':[{'index':i,'title_id':f'{p.title_id:016X}','kind':KINDS[p.kind],'version':p.version,'files':len(p.files)} for i,p in enumerate(packages)],'validation':'Package index only; full source integrity checked during conversion.'}
+            if op==OPERATIONS[5]:return nsp_artwork.inspect_nsp(path,self.cancel_event)
             return tools.inspect(path,cancel=self.cancel_event)
         def indexed(notify):
             data=call(notify);data['_source_key']=source_key;return data
@@ -275,7 +279,8 @@ class NupPanel(AmbientFrame):
         path=self.input.get().strip();op=self.operation.get();verify=self.verify.get();kinds=self.selected_kinds()
         if not path:self.status.set('Choose an input first.');return
         if op!=OPERATIONS[4] and self.catalog_source!=self.source_key():self.scan();return
-        if op!=OPERATIONS[4] and not kinds:self.status.set('Select at least one of Base, Updates or DLC.');return
+        if op not in OPERATIONS[4:] and not kinds:self.status.set('Select at least one of Base, Updates or DLC.');return
+        if op==OPERATIONS[5] and self.art_bytes is None:self.status.set('Add and crop artwork first.');return
         self.update_destination();output=self.output.get()
         level=PRESETS[self.preset.get()];large=self.large_raw.get();latest=self.latest_snapshot.get();prepared=self.prepared
         title=self.title_text.get();artwork=self.art_bytes;staging=self.staging_dir.get() or None;self.status.set('Preparing operation…')
@@ -290,6 +295,7 @@ class NupPanel(AmbientFrame):
                 with Archive(path,self.cancel_event) as archive:selection=[i for i,p in enumerate(archive.packages) if p.kind in kinds]
                 return tools.extract(path,output,selection=selection,**common)
             if op==OPERATIONS[3]:return tools.nup_to_nsp(path,output,include_kinds=kinds,verify=verify,staging_dir=staging,metrics=notify.metrics,**common)
+            if op==OPERATIONS[5]:return nsp_artwork.replace_artwork(path,output,artwork,verify=verify,metrics=notify.metrics,**common)
             return tools.inspect(path,verify=verify,**common)
         self.worker(call,'done')
     def show_report(self,data):
@@ -301,6 +307,7 @@ class NupPanel(AmbientFrame):
         if 'source_size' in data and data['source_size']:lines.append(f'Size change: {(1-data["size"]/data["source_size"])*100:.1f}% smaller (includes container overhead)')
         if 'verified' in data:lines.append('Integrity: '+('verified' if data['verified'] else 'structure checked / full readback skipped'))
         if 'output' in data:lines.append('\n'+data['output'])
+        if 'icons_replaced' in data:lines.append(f'Artwork icons written: {data["icons_replaced"]}')
         if 'validation' in data:lines.append(data['validation'])
         if data.get('latest_snapshot'):lines.append('Latest selected game snapshot · superseded versions omitted; selected base-only files retained.')
         if 'omitted_version_bytes' in data:lines.append(f'Superseded data omitted: {data["omitted_version_bytes"]/1024**2:.2f} MiB')
@@ -326,7 +333,7 @@ class NupPanel(AmbientFrame):
                     self.show_report(data)
                     if kind=='scan':
                         self.prepared=data.get('_prepared');self.catalog=data.get('packages_info',[]);self.catalog_source=data['_source_key']
-                        self.update_controls();self.status.set(f'{len(self.catalog)} package(s) found · choose what to include.')
+                        self.update_controls();self.status.set('Choose artwork, then run replacement.' if self.operation.get()==OPERATIONS[5] else f'{len(self.catalog)} package(s) found · choose what to include.')
                     else:
                         self.progress['value']=100;self.status.set('Operation complete · '+('integrity verified' if data.get('verified') else 'verification skipped'))
                         self.last_output=Path(data['output']);self.open_button.configure(state='normal')

@@ -101,6 +101,10 @@ Use **Paste** or **Ctrl+V** to add a copied bitmap, copied artwork file, or loca
 
 The app embeds the selected crop in the game NSP. No game artwork ships with this app.
 
+To change artwork on an existing unsigned plaintext NSP-Box application, open **NUP Tools → NSP artwork**, select the NSP, add/crop the cover and run the operation. A new `Game-artwork.nsp` is saved beside the original (existing outputs are kept). All standard language icons and recognized `Acd_<number>` control sets receive the selected cover. Other Control RomFS files and the original Program NCA are preserved; only the Control and Meta NCAs are rebuilt. The Program NCA hash is checked during streaming even with optional output readback disabled. This does not support encrypted retail NSPs, DLC-only NSPs, multi-title bundles, or console signing. Free space for a second NSP is required.
+
+CLI: `NSP-Box.exe --nup-operation replace-artwork --input Game.nsp --output Game-artwork.nsp --artwork cover.png --progress`
+
 If a standard `control.nacp` is present at the snapshot/main root or under `control/`, the app preserves it and updates uncompressed title text and the display version. Otherwise it generates basic control metadata. Generated fields are not a recreation of all original save-size, network, language, or DLC settings. A folder version such as `327680` is a numeric dump version, not necessarily a human-readable game version.
 
 ## Eglantine plaintext compatibility entries
