@@ -460,27 +460,35 @@ def build_snapshot_nsp(package,output,verify=True,notify=lambda *a:None,cancel=N
             require(exefs.is_dir() and (bool(rom_sources) if indexed else romfs.is_dir()),'Missing complete ExeFS/RomFS snapshot.')
             require(all(p.is_file() for p in exefs.iterdir()),'Nested ExeFS directories are unsupported by NSP.')
             if not indexed:rblob=fmt.romfs(romfs,[])
-            program=fmt.nca([fmt.pfs_section(fmt.filesystem([(p.name,p) for p in sorted(exefs.iterdir())])),fmt.romfs_section(rblob)],package.title_id,0,0)
+            exblob=fmt.filesystem([(p.name,p) for p in sorted(exefs.iterdir())])
             control_nca=fmt.nca([fmt.romfs_section(fmt.romfs(control,[]))],package.title_id,2,0)
-            records=[];entries=[]
-            phase[:]=[50,60,'Hashing NSP content'];last_progress=50
-            for blob,ctype in ((program,1),(control_nca,3)):
-                digest=blob.digest();entries.append((digest[:16].hex()+'.nca',blob));records.append(digest+digest[:16]+blob.size.to_bytes(6,'little')+bytes([ctype,0]))
-            cnmt=bytearray(0x20);struct.pack_into('<QIBBHHH',cnmt,0,package.title_id,package.version,0x80,0,16,len(records),0)
-            cnmt+=struct.pack('<QII',package.title_id+0x800,0,0)+b''.join(records);cnmt+=fmt.sha(cnmt)
-            meta=fmt.nca([fmt.pfs_section(fmt.filesystem([(f'Application_{package.title_id:016x}.cnmt',bytes(cnmt))]))],package.title_id,1,0)
-            entries.append((meta.digest()[:16].hex()+'.cnmt.nca',meta));blob=fmt.package(entries,'nsp')
+            def make_meta(records):
+                cnmt=bytearray(0x20);struct.pack_into('<QIBBHHH',cnmt,0,package.title_id,package.version,0x80,0,16,len(records),0)
+                cnmt+=struct.pack('<QII',package.title_id+0x800,0,0)+b''.join(records);cnmt+=fmt.sha(cnmt)
+                return fmt.nca([fmt.pfs_section(fmt.filesystem([(f'Application_{package.title_id:016x}.cnmt',bytes(cnmt))]))],package.title_id,1,0)
         temp=output.with_name(output.name+'.'+uuid.uuid4().hex[:10]+'.partial')
         try:
-            with temp.open('xb') as out:
-                done=0;last=0.0;meter.update('Writing reconstructed NSP',0,blob.size)
-                for b in blob.chunks(4*1024*1024):
-                    check(cancel);out.write(b);done+=len(b)
-                    meter.update('Writing reconstructed NSP',done,blob.size)
-                    now=time.monotonic()
-                    if now-last>=0.1:notify('Writing reconstructed NSP',60+25*done/blob.size);last=now
-                notify('Writing reconstructed NSP',85)
-                out.flush();os.fsync(out.fileno())
+            if package.kind!=2:
+                # Single pass over the staged RomFS: integrity hashes while writing,
+                # then the program NCA digest from the written output.
+                with temp.open('xb+') as out:
+                    phase[:]=[50,80,'Writing reconstructed NSP'];last_progress=50
+                    meter.update('Writing reconstructed NSP',0,rblob.size)
+                    def hashing(done,total):
+                        notify('Hashing NSP content',80+5*done/max(total,1));meter.update('Hashing NSP content',done,total)
+                    blob=fmt.write_application_nsp(out,exblob,rblob,control_nca,make_meta,package.title_id,0,writing=True,hashing=hashing)
+                    notify('Writing reconstructed NSP',85)
+                    out.flush();os.fsync(out.fileno())
+            else:
+                with temp.open('xb') as out:
+                    done=0;last=0.0;meter.update('Writing reconstructed NSP',0,blob.size)
+                    for b in blob.chunks(4*1024*1024):
+                        check(cancel);out.write(b);done+=len(b)
+                        meter.update('Writing reconstructed NSP',done,blob.size)
+                        now=time.monotonic()
+                        if now-last>=0.1:notify('Writing reconstructed NSP',60+25*done/blob.size);last=now
+                    notify('Writing reconstructed NSP',85)
+                    out.flush();os.fsync(out.fileno())
             if verify:
                 notify('Verifying reconstructed NSP',86)
                 with nsp_packages(temp,cancel) as rebuilt:

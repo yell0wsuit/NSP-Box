@@ -37,7 +37,8 @@ def u(fmt,buf,off=0):
         return struct.unpack_from('<'+fmt,buf.mapping,buf.offset+off)
     return struct.unpack_from('<'+fmt,buf,off)
 
-def digest(buf,check=None):
+def digest(buf,check=None,outer=None):
+    """SHA-256 of buf; `outer` (a hashlib object), if given, receives the same bytes."""
     check=checkpoint if check is None else check
     h=hashlib.sha256()
     if isinstance(buf,Region):
@@ -48,8 +49,18 @@ def digest(buf,check=None):
                 check()
                 with mapped[buf.offset+off:buf.offset+min(off+4*1024*1024,len(buf))] as block:
                     h.update(block)
-    else:h.update(buf)
+                    if outer is not None:outer.update(block)
+    else:
+        h.update(buf)
+        if outer is not None:outer.update(bytes(buf))
     return h.digest()
+
+def feed(hasher,mapping,start,end):
+    """Add mapping[start:end] to hasher in bounded, scoped views."""
+    with memoryview(mapping) as mapped:
+        for off in range(start,end,4*1024*1024):
+            checkpoint()
+            with mapped[off:min(end,off+4*1024*1024)] as chunk:hasher.update(chunk)
 
 def block_digests(buf,block_size,padded=False,workers=None):
     workers=min(4,os.cpu_count() or 1) if workers is None else max(1,min(16,workers))
@@ -227,15 +238,16 @@ def nca_sections(buf,verify_payload=True,plans=None):
         else:raise ValueError('Unsupported hash')
     return title,buf[0x205],sections
 
-def verified_nca(buf,workers=None):
+def verified_nca(buf,workers=None,outer=None):
     """Hash the NCA in physical order while checking adjacent integrity blocks.
 
     Every byte still contributes to the full SHA-256, including gaps and padding.
     Block hashes remain independent; only their memory traversal is interleaved.
+    `outer`, if given, receives the same bytes in the same order (whole-image hash).
     """
     workers=min(4,os.cpu_count() or 1) if workers is None else max(1,min(16,workers))
     if not isinstance(buf,Region) or len(buf)<8*1024*1024:
-        return digest(buf),nca_sections(buf)
+        return (digest(buf) if outer is None else digest(buf,outer=outer)),nca_sections(buf)
     plans=[]
     parsed=nca_sections(buf,plans=plans)
     plans.sort(key=lambda plan:plan[0].offset)
@@ -244,7 +256,7 @@ def verified_nca(buf,workers=None):
         if not len(data):continue
         if data.offset<cursor or data.offset+len(data)>buf.offset+len(buf):
             # Preserve the original verifier's semantics for unusual overlapping layouts.
-            return digest(buf),nca_sections(buf)
+            return (digest(buf) if outer is None else digest(buf,outer=outer)),nca_sections(buf)
         cursor=data.offset+len(data)
     h=hashlib.sha256()
     from collections import deque
@@ -265,7 +277,9 @@ def verified_nca(buf,workers=None):
         def hash_range(start,end):
             for off in range(start,end,4*1024*1024):
                 checkpoint()
-                with mapped[off:min(end,off+4*1024*1024)] as chunk:h.update(chunk)
+                with mapped[off:min(end,off+4*1024*1024)] as chunk:
+                    h.update(chunk)
+                    if outer is not None:outer.update(chunk)
         for data,block,padded,expected,label in plans:
             if not len(data):continue
             hash_range(cursor,data.offset)

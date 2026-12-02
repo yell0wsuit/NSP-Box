@@ -121,21 +121,31 @@ def source_inventory(root,notify=None):
         raise ValueError('The RomFS folder is empty.')
     return inventory
 
-def verify_image(path,snapshot,inventory,notify,cancel,source_hashes=None):
+def verify_image(path,snapshot,inventory,notify,cancel,source_hashes=None,file_hash=None):
+    """`file_hash` (a hashlib object), if given, receives every byte of the image."""
     verifier.checkpoint=lambda:fmt.checkpoint()
     with path.open('rb') as f:
         with mmap.mmap(f.fileno(),0,access=mmap.ACCESS_READ) as mm:
-            return _verify_region(verifier.Region(mm),snapshot,inventory,notify,source_hashes)
+            return _verify_region(verifier.Region(mm),snapshot,inventory,notify,source_hashes,file_hash)
 
-def _verify_region(buf,snapshot,inventory,notify,source_hashes=None):
+def _verify_region(buf,snapshot,inventory,notify,source_hashes=None,file_hash=None):
     verifier.require(bytes(buf[:4])==b'PFS0','NSP/PFS0 header')
     ncas=verifier.partition(buf);distribution=0
     parsed={};nca_hashes={}
-    for name,data in ncas.items():
+    # Hash the whole image during the NCA traversal when NCAs are laid out in
+    # order without overlap (always true for our output); otherwise separately.
+    ordered=sorted(ncas.items(),key=lambda item:item[1].offset)
+    fused=file_hash is not None and all(a.offset+len(a)<=b.offset for (_,a),(_,b) in zip(ordered,ordered[1:]))
+    cursor=buf.offset
+    for name,data in ordered:
         fmt.checkpoint()
         verifier.require(data[0x204]==distribution,'NCA distribution type')
-        nca_hashes[name],parsed[name]=verifier.verified_nca(data)
+        if fused:verifier.feed(file_hash,buf.mapping,cursor,data.offset)
+        nca_hashes[name],parsed[name]=verifier.verified_nca(data,outer=file_hash if fused else None)
+        cursor=data.offset+len(data)
         verifier.require(nca_hashes[name][:16].hex()==name[:32],'NCA content hash')
+    if fused:verifier.feed(file_hash,buf.mapping,cursor,buf.offset+len(buf))
+    elif file_hash is not None:verifier.digest(buf,outer=file_hash)
     program=next(v for v in parsed.values() if v[1]==0)
     verifier.require(program[0]==snapshot.title_id,'Program ID mismatch')
     exefs=verifier.partition(next(b for kind,b in program[2] if kind=='pfs'))
@@ -203,42 +213,41 @@ def build(snapshot,output,title,display_version,artwork_path=None,verify=True,no
         lambda count:notify(f'Building RomFS file tables · {count:,} files',2))
     exblob=fmt.filesystem([(p.name,p) for p in sorted((root/'exefs').iterdir()) if p.is_file()])
     if any(p.is_dir() for p in (root/'exefs').iterdir()):raise ValueError('ExeFS must contain files directly, not nested directories.')
-    phase[:]=[2,22,'Building RomFS integrity tree'];notify(phase[2],2)
-    program=fmt.nca([fmt.pfs_section(exblob),fmt.romfs_section(rblob)],snapshot.title_id,0,distribution)
-    timings['filesystems_and_integrity_tree']=time.perf_counter()-tick;tick=time.perf_counter()
+    timings['filesystems']=time.perf_counter()-tick;tick=time.perf_counter()
     with tempfile.TemporaryDirectory(prefix='nsp-box-control-') as tmp:
         entries,preserved=control_data(snapshot,title,display_version,art)
         for name,data in entries:(Path(tmp)/name).write_bytes(data)
-        phase[:]=[22,23,'Preparing artwork and metadata'];notify(phase[2],22)
+        phase[:]=[2,3,'Preparing artwork and metadata'];notify(phase[2],2)
         control=fmt.nca([fmt.romfs_section(fmt.romfs(Path(tmp),[]))],snapshot.title_id,2,distribution)
-        records=[];entries=[]
-        phase[:]=[23,44,'Hashing game content'];notify(phase[2],23)
-        for blob,ctype in [(program,1),(control,3)]:
-            digest=blob.digest();name=digest[:16].hex()+'.nca';entries.append((name,blob))
-            records.append(digest+digest[:16]+blob.size.to_bytes(6,'little')+bytes([ctype,0]))
-        cnmt=bytearray(0x20);struct.pack_into('<QIBBHHH',cnmt,0,snapshot.title_id,snapshot.version,0x80,0,16,len(records),0)
-        cnmt+=fmt.pack('QII',snapshot.title_id+0x800,0,0)+b''.join(records);cnmt+=fmt.sha(cnmt)
-        meta=fmt.nca([fmt.pfs_section(fmt.filesystem([(f'Application_{snapshot.title_id:016x}.cnmt',bytes(cnmt))]))],snapshot.title_id,1,distribution)
-        entries.append((meta.digest()[:16].hex()+'.cnmt.nca',meta))
-        timings['metadata_and_content_hashing']=time.perf_counter()-tick;tick=time.perf_counter()
-        result=fmt.package(entries,kind)
+        def make_meta(records):
+            cnmt=bytearray(0x20);struct.pack_into('<QIBBHHH',cnmt,0,snapshot.title_id,snapshot.version,0x80,0,16,len(records),0)
+            cnmt+=fmt.pack('QII',snapshot.title_id+0x800,0,0)+b''.join(records);cnmt+=fmt.sha(cnmt)
+            return fmt.nca([fmt.pfs_section(fmt.filesystem([(f'Application_{snapshot.title_id:016x}.cnmt',bytes(cnmt))]))],snapshot.title_id,1,distribution)
         temp_path=output.parent/(output.name+'.'+uuid.uuid4().hex[:10]+'.partial')
         committed=False;companion_created=False
         try:
-            h=hashlib.sha256();done=0;notify('Writing '+kind.upper(),45)
+            # One source pass: RomFS integrity hashes and source SHA-256 values are
+            # computed while the data is written. Only the output is read back.
+            phase[:]=[3,62,'Writing '+kind.upper()];notify(phase[2],3)
             captured={p:None for p in inventory} if verify else None
             fmt.capture_sources(captured)
+            def hashing(done,total):notify('Hashing game content',62+12*done/max(total,1))
             try:
-                with temp_path.open('xb') as f:
-                    for b in result.chunks(4*1024*1024):
-                        f.write(b);h.update(b);done+=len(b);notify('Writing '+kind.upper(),45+29*done/result.size)
+                with temp_path.open('xb+') as f:
+                    result=fmt.write_application_nsp(f,exblob,rblob,control,make_meta,snapshot.title_id,distribution,
+                                                     writing=True,hashing=hashing)
+                    timings['writing_and_integrity_tree']=time.perf_counter()-tick;tick=time.perf_counter()
                     f.flush();os.fsync(f.fileno())
+                    if not verify:
+                        notify('Hashing NSP',74)
+                        image_digest=fmt.range_digest(f,0,result.size)
             finally:fmt.capture_sources(None)
-            timings['writing']=time.perf_counter()-tick;tick=time.perf_counter()
             checked=None
             if verify:
                 notify('Verifying container integrity',75)
-                checked=verify_image(temp_path,snapshot,inventory,notify,cancel,captured)
+                h=hashlib.sha256()
+                checked=verify_image(temp_path,snapshot,inventory,notify,cancel,captured,file_hash=h)
+                image_digest=h.digest()
             timings['verification']=time.perf_counter()-tick
             for p,expected in inventory.items():
                 st=p.stat()
@@ -260,7 +269,7 @@ def build(snapshot,output,title,display_version,artwork_path=None,verify=True,no
             temp_path.rename(output);committed=True
             report={'app':'NSP Box','version':VERSION,'title':title,'title_id':f'{snapshot.title_id:016X}',
                     'snapshot':str(root),'snapshot_version':snapshot.version,'display_version':display_version,
-                    'size':result.size,'sha256':h.hexdigest(),'original_control_preserved':preserved,
+                    'size':result.size,'sha256':image_digest.hex(),'original_control_preserved':preserved,
                     'source_file_count':len(inventory),'verified':verify,'files':checked,
                     'timings_seconds':{**timings,'total':time.perf_counter()-started},
                     'verification_method':'Source SHA-256 captured during writing; full independent output readback.' if verify else 'Skipped',

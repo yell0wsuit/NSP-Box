@@ -18,13 +18,13 @@ class VerificationSafetyTests(unittest.TestCase):
     def tearDown(self):self.tmp.cleanup()
     def test_readback_does_not_reread_source_files(self):
         original_verify=engine.verify_image;original_open=Path.open
-        def verify_without_source_reads(path,snapshot,inventory,notify,cancel,source_hashes=None):
+        def verify_without_source_reads(path,snapshot,inventory,notify,cancel,source_hashes=None,**kw):
             self.assertEqual(set(source_hashes),set(inventory));self.assertTrue(all(len(v)==32 for v in source_hashes.values()))
             def guarded(p,*args,**kw):
                 if p in inventory:raise AssertionError('Redundant source reread')
                 return original_open(p,*args,**kw)
             with patch.object(Path,'open',guarded):
-                return original_verify(path,snapshot,inventory,notify,cancel,source_hashes)
+                return original_verify(path,snapshot,inventory,notify,cancel,source_hashes,**kw)
         with patch.object(engine,'verify_image',verify_without_source_reads):
             report=engine.build(self.snapshot,self.out,'Example','1')
         self.assertTrue(report['verified']);self.assertEqual(report['source_file_count'],4)
@@ -97,5 +97,42 @@ class VerificationSafetyTests(unittest.TestCase):
             with mmap.mmap(f.fileno(),0,access=mmap.ACCESS_READ) as mm:
                 with self.assertRaises(AssertionError):verifier.nca_sections(verifier.Region(mm))
         path.unlink()  # Also prove no mapping/file handle remains open on Windows.
+    def test_single_pass_writer_matches_classic_layout(self):
+        import hashlib
+        # Spans several 16 KiB IVFC blocks and the parallel (>8 MiB) hashing path.
+        (self.game/'romfs/big.bin').write_bytes(hashlib.shake_256(b'single pass').digest(9*1024*1024+123))
+        (self.game/'romfs/sub').mkdir();(self.game/'romfs/sub/tiny.txt').write_bytes(b'tiny')
+        fmt.configure()
+        def blobs():
+            rblob=fmt.romfs(self.game/'romfs',[])
+            exblob=fmt.filesystem([(p.name,p) for p in sorted((self.game/'exefs').iterdir())])
+            control=fmt.nca([fmt.romfs_section(fmt.Blob(fmt.romfs(self.game/'exefs',[])))],self.snapshot.title_id,2)
+            return rblob,exblob,control
+        def make_meta(records):
+            cnmt=bytearray(0x20);struct.pack_into('<QIBBHHH',cnmt,0,self.snapshot.title_id,0,0x80,0,16,len(records),0)
+            cnmt+=struct.pack('<QII',self.snapshot.title_id+0x800,0,0)+b''.join(records);cnmt+=fmt.sha(cnmt)
+            return fmt.nca([fmt.pfs_section(fmt.filesystem([('x.cnmt',bytes(cnmt))]))],self.snapshot.title_id,1,0)
+        rblob,exblob,control=blobs()
+        program=fmt.nca([fmt.pfs_section(exblob),fmt.romfs_section(rblob)],self.snapshot.title_id,0,0)
+        entries=[];records=[]
+        for blob,ctype in ((program,1),(control,3)):
+            d=blob.digest();entries.append((d[:16].hex()+'.nca',blob));records.append(d+d[:16]+blob.size.to_bytes(6,'little')+bytes([ctype,0]))
+        meta=make_meta(records);entries.append((meta.digest()[:16].hex()+'.cnmt.nca',meta))
+        classic=b''.join(fmt.package(entries).chunks())
+        rblob,exblob,control=blobs();path=self.root/'single.nsp'
+        romfs_inputs={p for p in (self.game/'romfs').rglob('*') if p.is_file()};reads=[];original_open=Path.open
+        def tracked(p,*args,**kw):
+            if p in romfs_inputs:reads.append(p)
+            return original_open(p,*args,**kw)
+        with path.open('xb+') as f,patch.object(Path,'open',tracked):
+            result=fmt.write_application_nsp(f,exblob,rblob,control,make_meta,self.snapshot.title_id)
+        self.assertEqual(path.read_bytes(),classic);self.assertEqual(result.size,len(classic))
+        self.assertEqual(sorted(reads),sorted(romfs_inputs),'Each RomFS source must be read exactly once')
+    def test_build_report_hash_matches_image_with_and_without_verification(self):
+        import hashlib
+        for verify in (True,False):
+            out=self.root/f'hash-{verify}.nsp'
+            report=engine.build(self.snapshot,out,'Example','1',verify=verify)
+            self.assertEqual(report['sha256'],hashlib.sha256(out.read_bytes()).hexdigest())
 
 if __name__=='__main__':unittest.main(verbosity=2)

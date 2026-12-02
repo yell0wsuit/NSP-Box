@@ -13,6 +13,7 @@ import threading
 
 BLOCK=1024*1024
 LARGE_FILE=256*1024*1024
+PROBE=4*1024*1024  # Leading bytes used to detect incompressible streamed files.
 MAX_ZSTD_WINDOW=1024*1024*1024  # The backend enforces this value in BYTES.
 NONE=0xffffffff
 KINDS=('base','update','addon','addon_update','system')
@@ -138,20 +139,33 @@ def dedup_stream(source,prefixes,seen,cancel,on_read):
 def write_extent(out,source,stream,first,level,large_raw,cancel,on_read,known_digest=None,workers=1):
     start=out.tell();codec=not (large_raw and source.size>LARGE_FILE) and source.size>0
     h=hashlib.sha256();count=0;failed=False
-    # Native Zstandard workers retain a single interoperable frame.
-    # Limit concurrency for high levels and avoid thread overhead on small files.
-    threads=min(2 if level==9 else 4,workers) if workers>1 and source.size>=32*BLOCK else 0
+    # Single-threaded streaming on purpose: native Zstandard workers ('threads')
+    # collapse to ~15-70 MB/s on incompressible or partly compressible game
+    # assets (vs ~500-900 MB/s single-threaded), and they buffer output until
+    # flush, which defeats the early raw fallback below. `workers` is kept for
+    # API compatibility; parallelism comes from the small-file batch pool.
     try:
-        options={'level':level,'write_content_size':True}
-        if threads:options['threads']=threads
-        compressor=zstd.ZstdCompressor(**options).compressobj(size=source.size) if codec else None
+        compressor=zstd.ZstdCompressor(level=level,write_content_size=True).compressobj(size=source.size) if codec else None
     except zstd.ZstdError:compressor=None;codec=False
+    # Probe the leading data. Already-compressed assets (.cmp, .zs, video) save
+    # nothing; store those raw from the retained probe instead of compressing
+    # the whole file and then re-reading it from the (often slow) source.
+    probe=[] if compressor and source.size>PROBE else None
     b=first or stream.read(BLOCK)
     while b:
         check(cancel);count+=len(b);require(count<=source.size,'Source grew during packaging.');h.update(b)
         try:
             if not failed:out.write(compressor.compress(b) if compressor else b)
-        except zstd.ZstdError:failed=True;compressor=None
+            if probe is not None and compressor:
+                probe.append(b)
+                if count>=PROBE:
+                    out.write(compressor.flush(zstd.COMPRESSOBJ_FLUSH_BLOCK))
+                    if out.tell()-start>=count:
+                        out.seek(start);out.truncate()
+                        for part in probe:out.write(part)
+                        compressor=None;codec=False
+                    probe=None
+        except zstd.ZstdError:failed=True;compressor=None;probe=None
         on_read(count);b=stream.read(BLOCK)
         # Early raw fallback avoids compressing the rest of an incompressible file.
         if compressor and out.tell()-start>=source.size:failed=True;compressor=None

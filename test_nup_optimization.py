@@ -110,6 +110,26 @@ class NupOptimizationTests(unittest.TestCase):
             self.assertEqual(a.files[0][5],1)
             self.assertTrue(a.verify()['verified'])
             self.assertEqual(b''.join(a.file_chunks(0)),data)
+    def test_streamed_files_single_threaded_and_incompressible_not_reread(self):
+        random=hashlib.shake_256(b'already compressed').digest(12*nf.BLOCK+5)
+        text=b'compressible game text '*600000
+        opens={'random':0,'text':0}
+        def counted(name,data):
+            def opener():opens[name]+=1;return io.BytesIO(data)
+            return nf.Source(len(data),opener)
+        files={'romfs/random.bin':counted('random',random),'romfs/text.bin':counted('text',text)}
+        compressor=nf.zstd.ZstdCompressor;options=[]
+        def recording(*a,**kw):options.append(kw);return compressor(*a,**kw)
+        path=self.root/'streamed.nup'
+        with patch.object(nf.zstd,'ZstdCompressor',recording):nf.pack([nf.Package(TID,0,0,files)],path,workers=4)
+        self.assertFalse(any('threads' in kw for kw in options),'Native Zstandard threads are slow on game assets')
+        self.assertEqual(opens,{'random':1,'text':1},'Streamed sources must be read once')
+        with nf.Archive(path) as a:
+            codecs={f[0]:f[5] for f in a.files}
+            self.assertEqual(codecs,{'random.bin':0,'text.bin':1})
+            a.verify()
+            self.assertEqual(a.packages[0].files['romfs/random.bin'].read_small(),random)
+            self.assertEqual(a.packages[0].files['romfs/text.bin'].read_small(),text)
     def test_contiguous_romfs_high_file_count(self):
         # CI exercises 100k virtual files; set NSP_BOX_STRESS_FILES=400000 locally.
         import os,time

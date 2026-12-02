@@ -233,8 +233,12 @@ def _romfs(root, manifest, notify=None, indexed=None, staging=None, write_source
     header=pack('10Q',0x50,dhpos,len(dhb),dtpos,len(dt),fhpos,len(fhb),ftpos,len(ft),datap)
     return Blob(header,dhb,dt,fhb,ft,datap-ftpos-len(ft),*payload)
 
-def integrity_hashes(blob,block,padded=False,workers=None,report=False):
-    """Read sequentially and hash bounded batches in order."""
+def integrity_hashes(blob,block,padded=False,workers=None,report=False,sink=None):
+    """Read sequentially and hash bounded batches in order.
+
+    `sink`, when given, receives every chunk in order on the calling thread, so
+    a caller can write the data while it is hashed instead of reading it twice.
+    """
     workers=min(4,os.cpu_count() or 1) if workers is None else max(1,min(8,workers))
     result=bytearray();done=0;last=0.0
     def hash_batch(data):
@@ -253,12 +257,16 @@ def integrity_hashes(blob,block,padded=False,workers=None,report=False):
         if report and now-last>=0.15:progress(done,blob.size);last=now
     batch=max(1,(1024*1024)//block)*block
     if workers==1 or blob.size<8*1024*1024:
-        for data in blob.chunks(batch):accept(hash_batch(data),len(data))
+        for data in blob.chunks(batch):
+            if sink:sink(data)
+            accept(hash_batch(data),len(data))
     else:
         with ThreadPoolExecutor(max_workers=workers) as pool:
             pending=deque()
             for data in blob.chunks(batch):
-                checkpoint();pending.append((pool.submit(hash_batch,data),len(data)))
+                checkpoint()
+                if sink:sink(data)
+                pending.append((pool.submit(hash_batch,data),len(data)))
                 if len(pending)>=workers*2:
                     future,size=pending.popleft();accept(future.result(),size)
             while pending:
@@ -276,11 +284,15 @@ def pfs_section(blob):
     struct.pack_into('<IIQQQQ',header,0x28,block,2,0,len(hashes),data_off,blob.size)
     return bytes(header),Blob(hashes,data_off-len(hashes),blob).pad(0x200)
 
-def romfs_section(blob):
-    block=0x4000
+ROMFS_BLOCK=0x4000
+
+def romfs_section(blob,data_hashes=None):
+    """IVFC section. `data_hashes` are precomputed level-6 block hashes, if any."""
+    block=ROMFS_BLOCK
     levels=[blob]
     for layer in range(5):
-        hashes=integrity_hashes(levels[0],block,padded=True,report=layer==0)
+        if layer==0 and data_hashes is not None:hashes=data_hashes
+        else:hashes=integrity_hashes(levels[0],block,padded=True,report=layer==0)
         levels.insert(0,Blob(hashes))
     master=sha(levels[0].read_head(block).ljust(block,b'\0'))
     header=bytearray(0x200);struct.pack_into('<HBBB',header,0,2,0,3,1)
@@ -310,6 +322,91 @@ def nca(sections, title_id, content_type, distribution=1):
     struct.pack_into('<Q',hdr,0x208,off)
     return Blob(hdr,*parts)
 
+
+def _write_zeros(out,size):
+    zero=bytes(min(size,4*1024*1024))
+    while size>0:
+        checkpoint();n=min(size,len(zero));out.write(zero[:n]);size-=n
+
+def _write_memory_parts(out,parts,size):
+    """Write the leading in-memory parts (bytes/zero padding) totalling `size`."""
+    for source,n in parts:
+        if size<=0:break
+        if isinstance(source,Path):raise ValueError('Unexpected file data in an integrity header region')
+        n=min(n,size);out.write(bytes(n) if source is None else source[:n]);size-=n
+    if size:raise ValueError('Integrity header region is shorter than expected')
+
+def range_digest(handle,start,size,report=None):
+    h=hashlib.sha256();buffer=bytearray(4*1024*1024);done=0;last=0.0
+    handle.seek(start)
+    with memoryview(buffer) as view:
+        while done<size:
+            checkpoint()
+            with view[:min(len(buffer),size-done)] as target:
+                n=handle.readinto(target)
+                if not n:raise IOError('Output became shorter during content hashing')
+                with target[:n] as chunk:h.update(chunk)
+            done+=n;now=time.monotonic()
+            if report and now-last>=0.15:report(done,size);last=now
+    if report:report(done,size)
+    return h.digest()
+
+def write_application_nsp(out,exefs,romfs_blob,control,make_meta,title_id,distribution=0,
+                          writing=None,hashing=None):
+    """Stream an application NSP reading the RomFS source exactly once.
+
+    Output bytes are identical to package([program, control, meta]) built from
+    nca([pfs_section(exefs), romfs_section(romfs_blob)]). The RomFS level-6
+    hashes are computed while the data is written. IVFC levels and NCA headers
+    (fixed sizes, known only afterwards) are then written in place, the program
+    NCA digest is taken from the written output, and the PFS0 header (fixed-
+    length hex names) plus the CNMT NCA are written last. `make_meta(records)`
+    returns the CNMT NCA for the given content records. `out` must be readable,
+    writable and positioned at 0 of an empty file. Returns the equivalent NSP
+    Blob (its size and layout), with `out` positioned at its end.
+    """
+    block=ROMFS_BLOCK
+    sizes=[romfs_blob.size]
+    for _ in range(5):sizes.insert(0,(sizes[0]+block-1)//block*32)
+    hash_area=sum(align(s,block) for s in sizes[:5])
+    pfs=pfs_section(exefs);pfs_body=pfs[1].pad(0x200)
+    # Same-size placeholders give the final layout before any digest is known.
+    layout=nca([pfs,(bytes(0x200),Blob(hash_area,romfs_blob.pad(block)))],title_id,0,distribution)
+    def records_for(program_digest,control_digest):
+        return [d+d[:16]+blob.size.to_bytes(6,'little')+bytes([ctype,0])
+                for d,blob,ctype in ((program_digest,layout,1),(control_digest,control,3))]
+    zero=bytes(32)
+    placeholder_meta=make_meta(records_for(zero,zero))
+    names=('0'*32+'.nca','0'*32+'.nca','0'*32+'.cnmt.nca')
+    placeholder=package(list(zip(names,(layout,control,placeholder_meta))))
+    header_size=placeholder.size-sum(b.pad(0x10).size for b in (layout,control,placeholder_meta))
+    _write_zeros(out,header_size)
+    program_at=out.tell()
+    out.write(bytes(0xc00))
+    for b in pfs_body.chunks(4*1024*1024):out.write(b)
+    levels_at=out.tell();_write_zeros(out,hash_area)
+    data_hashes=integrity_hashes(romfs_blob,block,padded=True,report=writing is not None,sink=out.write)
+    _write_zeros(out,align(romfs_blob.size,block)-romfs_blob.size)
+    section=romfs_section(romfs_blob,data_hashes)
+    program=nca([pfs,section],title_id,0,distribution)
+    if program.size!=layout.size or out.tell()-program_at!=program.size:
+        raise IOError('Program NCA layout changed while writing')
+    _write_zeros(out,program.pad(0x10).size-program.size)
+    out.seek(program_at);out.write(program.parts[0][0])
+    out.seek(levels_at);_write_memory_parts(out,section[1].parts,hash_area)
+    out.flush()
+    program_digest=range_digest(out,program_at,program.size,hashing)
+    out.seek(program_at+program.pad(0x10).size)
+    control_digest=control.digest()
+    for b in control.pad(0x10).chunks(4*1024*1024):out.write(b)
+    meta=make_meta(records_for(program_digest,control_digest))
+    if meta.size!=placeholder_meta.size:raise IOError('CNMT NCA layout changed while writing')
+    meta_name=meta.digest()[:16].hex()+'.cnmt.nca'
+    for b in meta.pad(0x10).chunks(4*1024*1024):out.write(b)
+    result=package([(program_digest[:16].hex()+'.nca',program),(control_digest[:16].hex()+'.nca',control),(meta_name,meta)])
+    if result.size!=placeholder.size or out.tell()!=result.size:raise IOError('NSP layout changed while writing')
+    out.seek(0);_write_memory_parts(out,result.parts,header_size);out.seek(result.size)
+    return result
 
 def package(entries, kind='nsp'):
     """Stream NCA blobs into NSP/PFS0; no other output formats are emitted."""
