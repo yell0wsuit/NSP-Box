@@ -298,7 +298,7 @@ def verified_nca(buf,workers=None,outer=None):
         while pending:consume()
     return h.digest(),parsed
 
-def romfs_files(buf,validate_name=None):
+def romfs_files(buf,validate_name=None,directories=None):
     """Bounded RomFS traversal: never follow repeated offsets in imported NSPs."""
     if validate_name is None:
         def validate_name(name):
@@ -317,6 +317,7 @@ def romfs_files(buf,validate_name=None):
             name=bytes(buf[dt+off+24:dt+off+24+n]).decode('utf-8')
             if name:validate_name(name)
             current=prefix+'/'+name if prefix and name else prefix or name
+            if directories is not None and current:directories.add(current)
             entry=first
             while entry!=0xffffffff:
                 check_cancel();require(entry not in seen_files and entry+32<=fs,'Cyclic or invalid RomFS file.');seen_files.add(entry)
