@@ -5,7 +5,7 @@ sys.path.insert(0, str(Path(__file__).parent / 'src'))
 from PIL import Image
 import engine, verify_format as vf
 from artwork import artwork_bytes
-from nsp_artwork import replace_artwork, inspect_nsp
+from nsp_artwork import replace_artwork, inspect_nsp, inspect_storage, replace_storage, STORAGE_FIELDS, STORAGE_PRESET, patch_storage
 
 
 class NspArtworkTests(unittest.TestCase):
@@ -60,6 +60,38 @@ class NspArtworkTests(unittest.TestCase):
         replace_artwork(self.output, second, red, verify=False)
         self.assertEqual(self.contents(second)[0], program)
         self.assertEqual(self.contents(second)[1]['icon_Japanese.dat'], red)
+
+    def test_storage_patch_preserves_every_other_byte(self):
+        original = bytes(range(256)) * 64
+        expected = bytearray(original)
+        for offset in STORAGE_FIELDS.values():
+            struct.pack_into('<Q', expected, offset, 0x4000)
+        self.assertEqual(patch_storage(original, STORAGE_PRESET), bytes(expected))
+        for invalid in (-1, 2**63, 'bad', True):
+            with self.assertRaises(ValueError):
+                patch_storage(original, {'TemporaryStorageSize': invalid})
+        with self.assertRaises(ValueError):
+            patch_storage(original[:-1], STORAGE_PRESET)
+        with self.assertRaises(ValueError):
+            patch_storage(original, {'unknown': 1})
+
+    def test_storage_repack_preserves_program_and_icons(self):
+        decorated = self.root / 'decorated.nsp'
+        replace_artwork(self.source, decorated, self.art, verify=False)
+        original = decorated.read_bytes()
+        program, files = self.contents(decorated)
+        self.assertEqual(inspect_storage(decorated)['storage'], dict.fromkeys(STORAGE_FIELDS, 0))
+        report = replace_storage(decorated, self.output, STORAGE_PRESET)
+        self.assertTrue(report['verified'])
+        self.assertEqual(inspect_storage(self.output)['storage'], STORAGE_PRESET)
+        new_program, new_files = self.contents(self.output)
+        self.assertEqual(program, new_program)
+        files['control.nacp'] = patch_storage(files['control.nacp'], STORAGE_PRESET)
+        self.assertEqual(files, new_files)
+        self.assertEqual(decorated.read_bytes(), original)
+        second = self.root / 'partial.nsp'
+        replace_storage(self.output, second, {'TemporaryStorageSize': '0x8000'}, verify=False)
+        self.assertEqual(inspect_storage(second)['storage'], dict(STORAGE_PRESET, TemporaryStorageSize=0x8000))
 
     def test_cancel_and_no_overwrite(self):
         event = threading.Event()
