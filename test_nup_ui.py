@@ -61,6 +61,23 @@ class NupInterfaceTests(unittest.TestCase):
         self.assertTrue((self.root/'Game-NSP').is_dir(),p.status.get())
         self.assertEqual(list(staging.iterdir()),[])
         self.assertFalse(self.errors)
+    def test_storage_editor_preset_and_output(self):
+        import engine, nsp_artwork
+        p=self.app.nup_panel
+        source=self.root/'Game.nsp'
+        engine.build(engine.find_snapshots(self.game)[0][0],source,'Test','1.0',verify=False)
+        p.operation.set(OPERATIONS[6]);p.changed();p.receive_drop(source)
+        self.until(lambda:not p.busy)
+        self.assertEqual(p.operation.get(),OPERATIONS[6])
+        self.assertEqual({name:var.get() for name,var in p.storage_vars.items()},
+                         dict.fromkeys(nsp_artwork.STORAGE_FIELDS,'0x0'))
+        p.storage_preset();p.start();self.until(lambda:not p.busy)
+        output=self.root/'Game-storage.nsp'
+        self.assertTrue(output.exists(),p.status.get())
+        self.assertEqual(nsp_artwork.inspect_storage(output)['storage'],nsp_artwork.STORAGE_PRESET)
+        self.assertEqual(nsp_artwork.inspect_storage(source)['storage'],dict.fromkeys(nsp_artwork.STORAGE_FIELDS,0))
+        self.assertFalse(self.errors)
+
     def test_minimum_layout_and_operation_controls(self):
         app=self.app;p=app.nup_panel;app.geometry('1010x830');self.pump(.2)
         self.assertFalse(p.include_area.winfo_ismapped());self.assertFalse(p.snapshot_check.winfo_ismapped())
