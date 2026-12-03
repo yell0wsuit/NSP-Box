@@ -105,6 +105,18 @@ To change artwork on an existing unsigned plaintext NSP-Box application, open **
 
 CLI: `NSP-Box.exe --nup-operation replace-artwork --input Game.nsp --output Game-artwork.nsp --artwork cover.png --progress`
 
+### Storage metadata editor
+
+Open **NUP Tools → NSP storage**, select a plaintext NSP-Box application, and inspect the three current byte counts. Edit them in decimal or hexadecimal, or explicitly choose **Test preset (0x4000 each)**, then run. The preset is a diagnostic workaround, not the intended storage configuration for every game. Use known build values when available. Zero is valid and is not automatically changed.
+
+The operation writes a separate `Game-storage.nsp`, modifies only the three root NACP fields (offsets `0x3080`, `0x3088`, `0x3168`), preserves icons and other files, and rebuilds Control and Meta NCAs. It streams and hashes the unchanged Program NCA and requires space for a second NSP. Encrypted retail packages, multi-title bundles, and console signing are not supported.
+
+CLI: `NSP-Box.exe --nup-operation inspect-storage --input Game.nsp`
+
+CLI: `NSP-Box.exe --nup-operation edit-storage --input Game.nsp --output Game-storage.nsp --storage-preset --progress`
+
+For individual overrides, use `--user-save-size`, `--user-journal-size`, and/or `--temporary-storage-size`. Omitted fields remain unchanged unless the preset is selected.
+
 If a standard `control.nacp` is present at the snapshot/main root or under `control/`, the app preserves it and updates uncompressed title text and the display version. Otherwise it generates basic control metadata. Generated fields are not a recreation of all original save-size, network, language, or DLC settings. A folder version such as `327680` is a numeric dump version, not necessarily a human-readable game version.
 
 ## Eglantine plaintext compatibility entries

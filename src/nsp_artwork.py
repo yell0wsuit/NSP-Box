@@ -1,4 +1,4 @@
-"""Replace presentation artwork in an unsigned plaintext NSP-Box application.
+"""Edit control metadata or artwork in an unsigned plaintext NSP-Box application.
 
 Only the small Control and Meta NCAs are rebuilt. Program NCA bytes are copied
 and hashed in bounded chunks, without extracting or indexing the game RomFS.
@@ -17,6 +17,37 @@ LANGUAGES = ('AmericanEnglish', 'BritishEnglish', 'Japanese', 'French', 'German'
              'BrazilianPortuguese', 'Polish', 'Thai')
 CHUNK = 4 * 1024 * 1024
 SMALL_NCA_LIMIT = 64 * 1024 * 1024
+STORAGE_FIELDS = {
+    'UserAccountSaveDataSize': 0x3080,
+    'UserAccountSaveDataJournalSize': 0x3088,
+    'TemporaryStorageSize': 0x3168,
+}
+STORAGE_PRESET = dict.fromkeys(STORAGE_FIELDS, 0x4000)
+
+
+def parse_storage_size(value):
+    """Accept decimal or 0x-prefixed byte counts within signed Int64 range."""
+    if isinstance(value, str):
+        value = int(value, 16 if value.lower().startswith('0x') else 10)
+    require(type(value) is int and 0 <= value <= 0x7fffffffffffffff,
+            'Storage byte counts must be nonnegative and fit Int64.')
+    return value
+
+
+def storage_values(nacp):
+    require(len(nacp) == 0x4000, 'Expected a standard 0x4000-byte NACP.')
+    return {name: struct.unpack_from('<Q', nacp, offset)[0]
+            for name, offset in STORAGE_FIELDS.items()}
+
+
+def patch_storage(nacp, overrides):
+    storage_values(nacp)
+    require(bool(overrides) and set(overrides) <= STORAGE_FIELDS.keys(),
+            'Choose at least one recognized storage field.')
+    data = bytearray(nacp)
+    for name, value in overrides.items():
+        struct.pack_into('<Q', data, STORAGE_FIELDS[name], parse_storage_size(value))
+    return bytes(data)
 
 
 @contextmanager
@@ -106,7 +137,7 @@ def _validate_artwork(data):
         image.load()
 
 
-def _control_blob(control, artwork, tid):
+def _control_blob(control, artwork, tid, storage=None):
     directories = set()
     files = vf.romfs_files(control[3][0][1], directories=directories)
     require('control.nacp' in files and len(files['control.nacp']) == 0x4000,
@@ -118,11 +149,16 @@ def _control_blob(control, artwork, tid):
             require(len(files[name]) == 0x4000, 'Invalid ACD control.nacp.')
             folders.add(name.rsplit('/', 1)[0] + '/')
     replaced = {}
-    for folder in folders:
-        replaced.update({folder + f'icon_{lang}.dat': artwork for lang in LANGUAGES})
-        for name in files:
-            if name.startswith(folder) and re.fullmatch(r'icon_[^/]+\.dat', name[len(folder):]):
-                replaced[name] = artwork
+    if artwork is not None:
+        for folder in folders:
+            replaced.update({folder + f'icon_{lang}.dat': artwork for lang in LANGUAGES})
+            for name in files:
+                if name.startswith(folder) and re.fullmatch(r'icon_[^/]+\.dat', name[len(folder):]):
+                    replaced[name] = artwork
+    icons = len(replaced)
+    if storage is not None:
+        # Only the application root NACP governs this override; preserve ACD sets.
+        replaced['control.nacp'] = patch_storage(bytes(files['control.nacp']), storage)
     with tempfile.TemporaryDirectory(prefix='nsp-box-artwork-') as directory:
         stage = Path(directory)
         def target(name):
@@ -141,16 +177,43 @@ def _control_blob(control, artwork, tid):
         blob = fmt.nca([fmt.romfs_section(fmt.romfs(stage, []))], tid, 2, 0)
         # Materialize only the bounded Control NCA while temporary files exist.
         require(blob.size <= SMALL_NCA_LIMIT, 'Rebuilt Control NCA exceeds the 64 MiB limit.')
-        return fmt.Blob(b''.join(blob.chunks())), len(replaced)
+        return fmt.Blob(b''.join(blob.chunks())), icons
+
+
+def inspect_storage(path, cancel=None):
+    with _source(Path(path).absolute(), cancel) as (source, root):
+        tid, version, _, control, *_ = _layout(root)
+        files = vf.romfs_files(control[3][0][1])
+        require('control.nacp' in files, 'Missing root control.nacp.')
+        values = storage_values(bytes(files['control.nacp']))
+        source.validate()
+        return {'packages_info': [{'index': 0, 'title_id': f'{tid:016X}', 'kind': 'base',
+                                   'version': version, 'files': 3}],
+                'storage': values, 'validation': 'Control and Meta integrity checked.'}
 
 
 def replace_artwork(path, output, artwork, verify=True, notify=lambda *a: None, cancel=None, metrics=None):
+    return _replace_control(path, output, artwork=artwork, verify=verify,
+                            notify=notify, cancel=cancel, metrics=metrics)
+
+
+def replace_storage(path, output, overrides, verify=True, notify=lambda *a: None, cancel=None, metrics=None):
+    require(bool(overrides) and set(overrides) <= STORAGE_FIELDS.keys(),
+            'Choose at least one recognized storage field.')
+    overrides = {name: parse_storage_size(value) for name, value in overrides.items()}
+    return _replace_control(path, output, storage=overrides, verify=verify,
+                            notify=notify, cancel=cancel, metrics=metrics)
+
+
+def _replace_control(path, output, artwork=None, storage=None, verify=True,
+                     notify=lambda *a: None, cancel=None, metrics=None):
     """Create a new NSP, preserving the original and the complete Program NCA."""
     path, output = Path(path).absolute(), Path(output).absolute()
     require(path.suffix.lower() == output.suffix.lower() == '.nsp', 'Choose NSP input and output files.')
     require(path.resolve() != output.resolve(), 'Input and output must differ.')
     require(not os.path.lexists(output), 'Output already exists; choose a new path.')
-    _validate_artwork(artwork)
+    if storage is None or artwork is not None:
+        _validate_artwork(artwork)
     output.parent.mkdir(parents=True, exist_ok=True)
     temporary = output.parent / (output.name + '.' + uuid.uuid4().hex + '.partial')
     created = False
@@ -158,7 +221,7 @@ def replace_artwork(path, output, artwork, verify=True, notify=lambda *a: None, 
         with _source(path, cancel) as (source, root):
             notify('Checking Control and Meta NCAs', 1)
             tid, version, program, control, cnmt_name, cnmt, records = _layout(root)
-            new_control, icons = _control_blob(control, artwork, tid)
+            new_control, icons = _control_blob(control, artwork, tid, storage)
             control_digest = new_control.digest()
             at = records[3][0]
             cnmt[at:at+54] = control_digest + control_digest[:16] + new_control.size.to_bytes(6, 'little')
@@ -215,9 +278,10 @@ def replace_artwork(path, output, artwork, verify=True, notify=lambda *a: None, 
             check(cancel)
             commit_file(temporary, output)
             created = False
-            notify('Artwork replaced', 100)
+            notify('Control metadata updated' if storage is not None else 'Artwork replaced', 100)
             return {'output': str(output), 'size': layout.size, 'verified': bool(verify),
-                    'icons_replaced': icons, 'title_id': f'{tid:016X}', 'version': version,
+                    **({'storage_overrides': storage} if storage is not None else {'icons_replaced': icons}),
+                    'title_id': f'{tid:016X}', 'version': version,
                     'validation': 'Program NCA preserved byte-for-byte; Control and Meta NCAs rebuilt.'}
     except (AssertionError, IndexError, KeyError, struct.error, StopIteration, RecursionError) as error:
         raise ValueError('Malformed or unsupported plaintext NSP: ' + str(error)) from error
