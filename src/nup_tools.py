@@ -241,7 +241,7 @@ def nsp_packages(path,cancel=None,notify=lambda *a:None,deep=True):
                         files[key]=Source(len(view),lambda v=view:SliceRegion(v),validator=source.validate)
                 for j in range(count):
                     at=0x20+extra+j*0x38;digest=bytes(cnmt[at:at+32]);name=bytes(cnmt[at+32:at+48]).hex()+'.nca'
-                    size=int.from_bytes(bytes(cnmt[at+48:at+54]),'little')
+                    size=int.from_bytes(bytes(cnmt[at+48:at+53]),'little')
                     require(name in ncas and len(ncas[name])==size and name[:32]==digest[:16].hex() and (not deep or hashes[name]==digest),'CNMT content record mismatch.')
                     require(name not in claimed,'Shared NCA records are unsupported.');claimed.add(name)
                     program_id,content_type,content=parsed[name];require(program_id==tid,'NSP content title ID mismatch.')
@@ -472,7 +472,7 @@ def build_snapshot_nsp(package,output,verify=True,notify=lambda *a:None,cancel=N
             exblob=fmt.filesystem([(p.name,p) for p in sorted(exefs.iterdir())])
             control_nca=fmt.nca([fmt.romfs_section(fmt.romfs(control,[]))],package.title_id,2,0)
             def make_meta(records):
-                cnmt=bytearray(0x20);struct.pack_into('<QIBBHHH',cnmt,0,package.title_id,package.version,0x80,0,16,len(records),0)
+                cnmt=bytearray(0x20);struct.pack_into('<QIBBHHH',cnmt,0,package.title_id,package.version,0x80,fmt.cnmt_platform(package.title_id),16,len(records),0)
                 cnmt+=struct.pack('<QII',package.title_id+0x800,0,0)+b''.join(records);cnmt+=fmt.sha(cnmt)
                 return fmt.nca([fmt.pfs_section(fmt.filesystem([(f'Application_{package.title_id:016x}.cnmt',bytes(cnmt))]))],package.title_id,1,0)
         temp=output.with_name(output.name+'.'+uuid.uuid4().hex[:10]+'.partial')

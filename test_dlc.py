@@ -40,6 +40,9 @@ class DlcTests(unittest.TestCase):
             with output.open('rb') as f,mmap.mmap(f.fileno(),0,access=mmap.ACCESS_READ) as m:
                 files,_=dlc.container_files(reader.Region(m))
                 self.assertEqual({b[0x205] for b in files.values()},{1,5})
+                meta=next(reader.nca_sections(b) for b in files.values() if b[0x205]==1)
+                cnmt=next(iter(reader.partition(meta[2][0][1]).values()))
+                self.assertEqual(cnmt[0xD],1)
             self.assertFalse((output.parent/'main.npdm').exists())
             self.assertFalse(output.with_suffix(output.suffix+'.report.json').exists())
     def test_xci_output_is_rejected(self):

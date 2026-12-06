@@ -188,7 +188,7 @@ def verify(path, snapshot, sources, notify=lambda *a: None, captured=None):
         at = 0x20 + extra
         name = bytes(c[at+32:at+48]).hex() + '.nca'
         reader.require(name in files and hashes[name] == bytes(c[at:at+32]), 'CNMT Data hash')
-        reader.require(int.from_bytes(bytes(c[at+48:at+54]), 'little') == len(files[name]), 'CNMT Data size')
+        reader.require(int.from_bytes(bytes(c[at+48:at+53]), 'little') == len(files[name]), 'CNMT Data size')
         reader.require((c[at+54], c[at+55]) == (CNMT_DATA, 0), 'CNMT Data record type/index')
         packed = reader.romfs_files(next(b for k, b in parsed[NCA_PUBLIC_DATA] if k == 'romfs'))
         original = {p.relative_to(snapshot.root/'romfs').as_posix(): p for p in sources}
@@ -219,11 +219,11 @@ def build_image(romfs, title_id, version, hashing=lambda:None):
     digest = data.digest()
     name = digest[:16].hex()+'.nca'
     c = bytearray(0x20)
-    struct.pack_into('<QIBBHHH', c, 0, title_id, version, 0x82, 0, 0x18, 1, 0)
+    struct.pack_into('<QIBBHHH', c, 0, title_id, version, 0x82, fmt.cnmt_platform(title_id), 0x18, 1, 0)
     # Minimal AddOnContent extended header: original application ID, unknown
     # required application version/accessibilities/data-patch ID left at zero.
     c += struct.pack('<QIB3xQ', (title_id & BASE_MASK), 0, 0, 0)
-    c += digest + digest[:16] + data.size.to_bytes(6, 'little') + bytes([CNMT_DATA, 0])
+    c += fmt.cnmt_record(digest, data.size, CNMT_DATA)
     c += fmt.sha(c)
     meta = fmt.nca([fmt.pfs_section(fmt.filesystem([(f'AddOnContent_{title_id:016x}.cnmt', c)]))],
                    title_id, 1, 0)

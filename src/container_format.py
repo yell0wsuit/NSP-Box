@@ -304,6 +304,24 @@ def romfs_section(blob,data_hashes=None):
     header[0xc8:0xe8]=master
     return bytes(header),Blob(*parts)
 
+# Modern PackagedContentInfo (15.0.0+): uint40 size and separate attributes.
+# https://switchbrew.org/wiki/CNMT#PackagedContentInfo
+def cnmt_size_field(size):
+    if not 0 <= size < 1 << 40:
+        raise ValueError('Modern CNMT content size must fit 40 bits.')
+    return size.to_bytes(5, 'little')
+
+
+def cnmt_record(digest, size, content_type, id_offset=0, attributes=0):
+    return digest + digest[:16] + cnmt_size_field(size) + bytes([attributes, content_type, id_offset])
+
+
+def cnmt_platform(title_id):
+    # Synthetic snapshots use the platform of the supplied title/program ID.
+    # This does not infer the original application identity of an upgrade pack.
+    return 1 if title_id >> 56 == 4 else 0
+
+
 def nca(sections, title_id, content_type, distribution=1):
     if len(sections)>4:raise ValueError('NCA supports at most four sections.')
     hdr=bytearray(0xc00);hdr[0x200:0x204]=b'NCA3'
@@ -373,7 +391,7 @@ def write_application_nsp(out,exefs,romfs_blob,control,make_meta,title_id,distri
     # Same-size placeholders give the final layout before any digest is known.
     layout=nca([pfs,(bytes(0x200),Blob(hash_area,romfs_blob.pad(block)))],title_id,0,distribution)
     def records_for(program_digest,control_digest):
-        return [d+d[:16]+blob.size.to_bytes(6,'little')+bytes([ctype,0])
+        return [cnmt_record(d,blob.size,ctype)
                 for d,blob,ctype in ((program_digest,layout,1),(control_digest,control,3))]
     zero=bytes(32)
     placeholder_meta=make_meta(records_for(zero,zero))

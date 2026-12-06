@@ -146,6 +146,7 @@ class NupTests(unittest.TestCase):
             meta=next(vf.nca_sections(nca) for nca in entries.values() if nca[0x205]==1)
             cnmt=next(iter(vf.partition(meta[2][0][1]).values()))
             self.assertEqual(cnmt[0xc],0x82)
+            self.assertEqual(cnmt[0xd],1)
             self.assertEqual(vf.u('Q',cnmt,0x20)[0],TID)
             self.assertEqual(cnmt[0x20+0x18+54],2)
         with nt.nsp_packages(addon) as packages:
