@@ -202,6 +202,39 @@ class NupTests(unittest.TestCase):
         self.assertEqual(restored[0].metadata,packages[2].metadata)
         self.assertEqual(restored[0].flags,1);nf.pack(restored,self.root/'selected-repacked.nup')
         self.assertFalse((out/'base').exists());self.assertTrue((out/'updates/131072/exefs/main.npdm').exists())
+    def test_switch2_edition_upgrade_pack_identity(self):
+        nx=0x010015100B514000
+        ounce=0x040015100B514001
+        upgrade=0x010015100B515001
+        self.assertTrue(nf.addon_matches_base(ounce,upgrade))
+        self.assertTrue(nf.addon_matches_base(nx,upgrade))
+        self.assertTrue(nf.addon_matches_base(TID,TID+0x1001))
+        self.assertFalse(nf.addon_matches_base(ounce,upgrade+1))
+        self.assertFalse(nf.addon_matches_base(ounce,upgrade+0x2000))
+        self.assertFalse(nf.addon_matches_base(ounce-1,upgrade))
+        self.assertFalse(nf.addon_matches_base(ounce,upgrade-1))
+        self.assertFalse(nf.addon_matches_base(nx,0x040015100B515001))
+        data=bytearray(0x100)
+        data[:4]=b'META';struct.pack_into('<II',data,0x70,0x80,0x80)
+        data[0x80:0x84]=b'ACI0';struct.pack_into('<Q',data,0x90,ounce)
+        base=nf.Package(ounce,0,0,{'exefs/main.npdm':nf.Source.data(bytes(data)),
+            'exefs/main':nf.Source.data(b'NSO0'+bytes(256)),
+            'romfs/base':nf.Source.data(b'base')})
+        addon=nf.Package(upgrade,0,2,{'romfs/addon':nf.Source.data(b'upgrade')})
+        path=self.root/'edition.nup'
+        nf.pack([base,addon],path)
+        with nf.Archive(path) as archive:
+            self.assertEqual([p.title_id for p in archive.packages],[ounce,upgrade])
+            self.assertTrue(archive.verify()['verified'])
+            self.assertEqual(nt.merge_game(archive.packages).title_id,ounce)
+        output=self.root/'edition-extracted'
+        nf.extract(path,output)
+        restored=nt.discover(output)
+        self.assertEqual([p.title_id for p in restored],[ounce,upgrade])
+        nf.pack(restored,self.root/'edition-repacked.nup')
+        with self.assertRaisesRegex(ValueError,'different game'):
+            nf.pack([base,nf.Package(upgrade+1,0,2,addon.files)],self.root/'wrong-upgrade.nup')
+
     def test_unrelated_updates_and_ambiguous_duplicate_rejected(self):
         a=nf.Package(TID,0,0,{'romfs/x':nf.Source.data(b'x')})
         b=nf.Package(TID+0x2000,1,1,{'romfs/x':nf.Source.data(b'x')})

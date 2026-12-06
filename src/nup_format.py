@@ -107,6 +107,26 @@ def parse_tlvs(data):
         items.append((kind,data[at:at+size]));at+=size
     return items
 
+def addon_matches_base(base_id, addon_id):
+    """Match ordinary DLC or the exact Switch 2 Edition upgrade pack.
+
+    Switchbrew: an active upgrade's ProgramId is the NX base ProgramId
+    with platform byte 01 changed to 04, plus the upgrade DLC index.
+    The DLC itself retains the original NX application's identity.
+    Do not normalize arbitrary cross-platform IDs or rewrite either ID.
+    https://switchbrew.org/wiki/Switch_2:_Title_list/Games
+    """
+    mask=~0x1fff
+    if (base_id & mask)==(addon_id & mask):return True
+    if base_id>>56!=4 or addon_id>>56!=1:return False
+    offset=addon_id&0x1fff
+    if not 0x1001<=offset<=0x17ff:return False
+    index=offset-0x1000
+    nx_base=addon_id&mask
+    ounce_base=(nx_base&0x00ffffffffffffff)|(4<<56)
+    return base_id==ounce_base+index
+
+
 def validate_packages(packages):
     require(0<len(packages)<=4096,'NUP needs 1–4096 packages.')
     require(sum(p.kind==0 for p in packages)<=1,'NUP v1 permits only one base package.')
@@ -117,7 +137,7 @@ def validate_packages(packages):
         require(p.flags in (0,1) and (not p.flags or p.kind==1),'Unknown package flags.')
         require(p.kind!=1 or p.flags==int(base is None),'Invalid standalone-update flag.')
         if base and p.kind==1:require(p.title_id&~0x1fff==base.title_id&~0x1fff,'Update belongs to a different game.')
-        if base and p.kind==2:require(p.title_id&~0x1fff==base.title_id&~0x1fff,'DLC belongs to a different game.')
+        if base and p.kind==2:require(addon_matches_base(base.title_id,p.title_id),'DLC belongs to a different game.')
 
 @contextmanager
 def dedup_stream(source,prefixes,seen,cancel,on_read):
