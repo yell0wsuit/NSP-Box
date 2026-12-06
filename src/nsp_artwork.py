@@ -5,7 +5,7 @@ and hashed in bounded chunks, without extracting or indexing the game RomFS.
 """
 from contextlib import contextmanager
 from pathlib import Path
-import hashlib, io, mmap, os, re, struct, tempfile, uuid
+import hashlib, io, mmap, os, re, struct, tempfile, uuid, zlib
 from PIL import Image
 import container_format as fmt
 import verify_format as vf
@@ -64,19 +64,57 @@ def _read_text(data):
     return data.split(b'\0', 1)[0].decode('utf-8', 'replace')
 
 
+def _decode_titles(nacp):
+    """Switchbrew NACP TitlesDataFormat; raw RFC 1951 stream, not a zlib wrapper."""
+    require(len(nacp) == 0x4000, 'Expected a standard 0x4000-byte NACP.')
+    kind = nacp[0x3215]
+    if kind == 0:
+        return bytearray(nacp[:0x3000])
+    require(kind == 1, f'Unknown NACP title format {kind}.')
+    size = struct.unpack_from('<H', nacp, 0)[0]
+    require(0 < size <= 0x2ffe, 'Invalid compressed NACP title format: size out of bounds.')
+    try:
+        decoder = zlib.decompressobj(wbits=-15)
+        raw = decoder.decompress(nacp[2:2 + size], 0x6001)
+    except zlib.error as error:
+        raise ValueError('Invalid compressed NACP title format: malformed DEFLATE.') from error
+    require(len(raw) == 0x6000 and decoder.eof and not decoder.unconsumed_tail
+            and not decoder.unused_data,
+            'Invalid compressed NACP title format: expected exactly 32 complete language entries.')
+    return bytearray(raw)
+
+
+def _encode_titles(raw, kind):
+    if kind == 0:
+        require(len(raw) == 0x3000, 'Invalid uncompressed NACP title size.')
+        return bytes(raw)
+    require(kind == 1 and len(raw) == 0x6000, 'Invalid compressed NACP title size or format.')
+    compressor = zlib.compressobj(level=9, wbits=-15)
+    compressed = compressor.compress(raw) + compressor.flush()
+    require(len(compressed) <= 0x2ffe,
+            'Edited NACP titles exceed the 0x2FFE-byte compressed storage capacity.')
+    return (struct.pack('<H', len(compressed)) + compressed).ljust(0x3000, b'\0')
+
+
 def metadata_values(nacp):
     require(len(nacp) == 0x4000, 'Expected a standard 0x4000-byte NACP.')
     localized = []
     titles_format = nacp[0x3215]
-    # Format1 stores compressed title data, not fixed-width UTF-8 entries.
-    for slot in range(16 if titles_format == 0 else 0):
-        offset = slot * 0x300
-        title = _read_text(nacp[offset:offset + 0x200])
-        publisher = _read_text(nacp[offset + 0x200:offset + 0x300])
-        if title or publisher:
-            localized.append({'slot': slot, 'title': title, 'publisher': publisher})
+    error = None
+    try:
+        raw = _decode_titles(nacp)
+    except ValueError as exc:
+        error = str(exc)
+    else:
+        for slot in range(len(raw) // 0x300):
+            offset = slot * 0x300
+            title = _read_text(raw[offset:offset + 0x200])
+            publisher = _read_text(raw[offset + 0x200:offset + 0x300])
+            if title or publisher:
+                localized.append({'slot': slot, 'title': title, 'publisher': publisher})
     return {'display_version': _read_text(nacp[DISPLAY_VERSION_OFFSET:DISPLAY_VERSION_OFFSET + 0x10]),
-            'localized': localized, 'titles_data_format': titles_format}
+            'localized': localized, 'titles_data_format': titles_format,
+            'titles_error': error, 'language_capacity': {0: 16, 1: 32}.get(titles_format)}
 
 
 def validate_metadata(overrides):
@@ -85,22 +123,26 @@ def validate_metadata(overrides):
 
 
 def patch_metadata(nacp, overrides):
-    values = metadata_values(nacp)
+    require(len(nacp) == 0x4000, 'Expected a standard 0x4000-byte NACP.')
     encoded = validate_metadata(overrides)
     data = bytearray(nacp)
-    # Replace only explicitly selected fields, in existing populated language slots.
-    # Do not populate unused languages or modify language flags.
-    slots = [entry['slot'] for entry in values['localized']]
+    # Preserve the original compressed bytes for non-title edits, even if
+    # an unknown title format is encountered.
     if 'title' in encoded or 'publisher' in encoded:
-        require(values['titles_data_format'] == 0,
-                'Compressed or unknown NACP title format: title/publisher editing is unsupported; other metadata can still be edited.')
+        raw = _decode_titles(nacp)
+        slots = [slot for slot in range(len(raw) // 0x300)
+                 if _read_text(raw[slot * 0x300:slot * 0x300 + 0x200])
+                 or _read_text(raw[slot * 0x300 + 0x200:(slot + 1) * 0x300])]
         require(bool(slots), 'No populated NACP language slots; cannot edit localized text.')
-    for slot in slots:
-        at = slot * 0x300
-        if 'title' in encoded:
-            data[at:at + 0x200] = encoded['title']
-        if 'publisher' in encoded:
-            data[at + 0x200:at + 0x300] = encoded['publisher']
+        original = bytes(raw)
+        for slot in slots:
+            at = slot * 0x300
+            if 'title' in encoded:
+                raw[at:at + 0x200] = encoded['title']
+            if 'publisher' in encoded:
+                raw[at + 0x200:at + 0x300] = encoded['publisher']
+        if raw != original:
+            data[:0x3000] = _encode_titles(raw, nacp[0x3215])
     if 'display_version' in encoded:
         data[DISPLAY_VERSION_OFFSET:DISPLAY_VERSION_OFFSET + 0x10] = encoded['display_version']
     return bytes(data)
