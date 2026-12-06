@@ -250,9 +250,18 @@ def nsp_packages(path,cancel=None,notify=lambda *a:None,deep=True):
                         add_files('romfs',romfs_files(next(b for k,b in content if k=='romfs')))
                         dirs.update(('exefs','romfs'))
                     elif content_type==2:add_files('data/control',romfs_files(content[0][1]))
-                    elif content_type==4:add_files('romfs',romfs_files(content[0][1]));dirs.add('romfs')
+                    elif content_type in (4,5) and ctype==0x82:
+                        # Read legacy NSP-Box Data NCAs (4) for recovery, but
+                        # new DLC output uses PublicData (5), as Ryujinx expects.
+                        require(cnmt[at+54]==2 and cnmt[at+55]==0 and [k for k,_ in content]==['romfs'],'Invalid DLC content record or layout.')
+                        add_files('romfs',romfs_files(content[0][1]));dirs.add('romfs')
                     else:raise ValueError('Unsupported NSP content type.')
                 files['data/nsp/'+cnmtname]=Source.data(bytes(cnmt))
+                if ctype==0x82:
+                    import dlc
+                    dlc.parse_id(tid)
+                    require(extra==0x18 and count==1 and vf.u('Q',cnmt,0x20)[0]==(tid & dlc.BASE_MASK),'Invalid DLC CNMT application mapping.')
+                    require(any(n.startswith('romfs/') for n in files) and all(n.startswith(('romfs/','data/nsp/')) for n in files),'Expected data-only DLC RomFS.')
                 if ctype==0x80:require('exefs/main.npdm' in files and 'exefs/main' in files and any(n.startswith('romfs/') for n in files),'NSP does not contain a complete game snapshot.')
                 if 'exefs/main.npdm' in files:require(npdm_id(files['exefs/main.npdm'].read_small())==tid,'NPDM/title identity mismatch.')
                 packages.append(Package(tid,version,0 if ctype==0x80 else 2,files,dirs,metadata_for(files)))
