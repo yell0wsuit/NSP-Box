@@ -7,6 +7,8 @@ import container_format as fmt
 import verify_format as reader
 
 BASE_MASK = 0xffffffffffffe000
+NCA_PUBLIC_DATA = 5
+CNMT_DATA = 2
 
 
 def parse_id(value):
@@ -163,7 +165,7 @@ def verify(path, snapshot, sources, notify=lambda *a: None, captured=None):
     reader.checkpoint = fmt.checkpoint
     with Path(path).open('rb') as f, mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as mm:
         files, distribution = container_files(reader.Region(mm))
-        reader.require(len(files) == 2, 'Expected exactly Data and Meta NCAs')
+        reader.require(len(files) == 2, 'Expected exactly PublicData and Meta NCAs')
         parsed = {}
         hashes = {}
         for name, data in files.items():
@@ -174,7 +176,7 @@ def verify(path, snapshot, sources, notify=lambda *a: None, captured=None):
             reader.require(tid == snapshot.title_id, 'DLC title ID')
             reader.require(kind not in parsed, 'Duplicate content type')
             parsed[kind] = sections
-        reader.require(set(parsed) == {1, 4}, 'DLC must contain Meta and Data, no game executable')
+        reader.require(set(parsed) == {1, NCA_PUBLIC_DATA}, 'DLC must contain Meta and PublicData, no game executable')
         cfiles = reader.partition(parsed[1][0][1])
         reader.require(list(cfiles) == [f'AddOnContent_{snapshot.title_id:016x}.cnmt'], 'CNMT filename')
         c = next(iter(cfiles.values()))
@@ -187,8 +189,8 @@ def verify(path, snapshot, sources, notify=lambda *a: None, captured=None):
         name = bytes(c[at+32:at+48]).hex() + '.nca'
         reader.require(name in files and hashes[name] == bytes(c[at:at+32]), 'CNMT Data hash')
         reader.require(int.from_bytes(bytes(c[at+48:at+54]), 'little') == len(files[name]), 'CNMT Data size')
-        reader.require((c[at+54], c[at+55]) == (2, 0), 'CNMT Data record type/index')
-        packed = reader.romfs_files(next(b for k, b in parsed[4] if k == 'romfs'))
+        reader.require((c[at+54], c[at+55]) == (CNMT_DATA, 0), 'CNMT Data record type/index')
+        packed = reader.romfs_files(next(b for k, b in parsed[NCA_PUBLIC_DATA] if k == 'romfs'))
         original = {p.relative_to(snapshot.root/'romfs').as_posix(): p for p in sources}
         reader.require(set(original) == set(packed), 'DLC RomFS file list')
         total = sum(st[0] for st in sources.values())
@@ -209,7 +211,10 @@ def verify(path, snapshot, sources, notify=lambda *a: None, captured=None):
 
 def build_image(romfs, title_id, version, hashing=lambda:None):
     title_id=parse_id(title_id);version=parse_version(version)
-    data = fmt.nca([fmt.romfs_section(romfs)], title_id, 4, 0)
+    # DLC NCAs use PublicData (5), not private Data (4). Ryujinx filters
+    # by this header value before it checks the application ID. The CNMT
+    # content-record enum is independent and still uses Data (2).
+    data = fmt.nca([fmt.romfs_section(romfs)], title_id, NCA_PUBLIC_DATA, 0)
     hashing()
     digest = data.digest()
     name = digest[:16].hex()+'.nca'
@@ -218,7 +223,7 @@ def build_image(romfs, title_id, version, hashing=lambda:None):
     # Minimal AddOnContent extended header: original application ID, unknown
     # required application version/accessibilities/data-patch ID left at zero.
     c += struct.pack('<QIB3xQ', (title_id & BASE_MASK), 0, 0, 0)
-    c += digest + digest[:16] + data.size.to_bytes(6, 'little') + bytes([2, 0])
+    c += digest + digest[:16] + data.size.to_bytes(6, 'little') + bytes([CNMT_DATA, 0])
     c += fmt.sha(c)
     meta = fmt.nca([fmt.pfs_section(fmt.filesystem([(f'AddOnContent_{title_id:016x}.cnmt', c)]))],
                    title_id, 1, 0)

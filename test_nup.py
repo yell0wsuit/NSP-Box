@@ -1,6 +1,6 @@
 """NUP interoperability, conversion semantics and hostile-input failure tests."""
 from pathlib import Path
-import hashlib, io, json, os, struct, sys, tempfile, threading, unittest
+import hashlib, io, json, mmap, os, struct, sys, tempfile, threading, unittest
 from unittest.mock import patch
 sys.path.insert(0,str(Path(__file__).parent/'src'))
 import nup_format as nf, nup_tools as nt, engine
@@ -136,12 +136,44 @@ class NupTests(unittest.TestCase):
             self.assertEqual(packages[0].title_id,TID);self.assertEqual(packages[0].version,131072)
             self.assertEqual(packages[0].files['romfs/shared'].read_small(),b'latest')
             self.assertIn('romfs/base-only',packages[0].files)
+        # Independently assert the header filter used by Ryujinx's DLC manager.
+        import verify_format as vf
+        with addon.open('rb') as stream, mmap.mmap(stream.fileno(),0,access=mmap.ACCESS_READ) as mapping:
+            entries=vf.partition(vf.Region(mapping))
+            self.assertEqual({nca[0x205] for nca in entries.values()},{1,5})
+            public_data=next(nca for nca in entries.values() if nca[0x205]==5)
+            self.assertEqual(vf.u('Q',public_data,0x210)[0] & ~0x1fff,TID)
+            meta=next(vf.nca_sections(nca) for nca in entries.values() if nca[0x205]==1)
+            cnmt=next(iter(vf.partition(meta[2][0][1]).values()))
+            self.assertEqual(cnmt[0xc],0x82)
+            self.assertEqual(vf.u('Q',cnmt,0x20)[0],TID)
+            self.assertEqual(cnmt[0x20+0x18+54],2)
         with nt.nsp_packages(addon) as packages:
             self.assertEqual(packages[0].title_id,TID+0x1001);self.assertEqual(packages[0].kind,2)
             self.assertEqual(packages[0].files['romfs/addon'].read_small(),b'addon data')
         # Select the older update explicitly: retain base-only files, use its ExeFS.
         selected=self.root/'older.nsp';nt.nup_to_nsp(path,selected,selection=1)
         with nt.nsp_packages(selected) as packages:self.assertEqual(packages[0].files['romfs/shared'].read_small(),b'older');self.assertEqual(packages[0].version,65536)
+    def test_legacy_dlc_nsp_can_be_imported_and_rebuilt_as_public_data(self):
+        import dlc, container_format as fmt, verify_format as vf
+        bundle=self.bundle()
+        snapshot=dlc.find_snapshots(bundle/'dlc')[0]
+        legacy=self.root/'legacy.nsp'
+        original_nca=fmt.nca
+        def legacy_nca(sections,title_id,content_type,distribution=1):
+            return original_nca(sections,title_id,4 if content_type==5 else content_type,distribution)
+        with patch.object(fmt,'nca',side_effect=legacy_nca):
+            dlc.build(snapshot,legacy,verify_output=False)
+        archive=self.root/'legacy.nup'
+        nt.nsp_to_nup(legacy,archive)
+        repaired=self.root/'repaired.nsp'
+        nt.nup_to_nsp(archive,repaired)
+        with repaired.open('rb') as stream, mmap.mmap(stream.fileno(),0,access=mmap.ACCESS_READ) as mapping:
+            self.assertEqual({nca[0x205] for nca in vf.partition(vf.Region(mapping)).values()},{1,5})
+        with nt.nsp_packages(repaired) as packages:
+            self.assertEqual(packages[0].title_id,TID+0x1001)
+            self.assertEqual(packages[0].files['romfs/addon'].read_small(),b'addon data')
+
     def test_empty_base_update_only_and_partial_refusal(self):
         root=self.root/'update-only';(root/'base').mkdir(parents=True)
         snapshot(root/'updates/327680',{'updated':b'complete'},3)

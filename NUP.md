@@ -208,3 +208,8 @@ NSP-Box.exe --nup-operation edit-metadata --input Game.nsp --output Game-metadat
 ```
 
 Optional switches: `--title`, `--publisher`, `--artwork`, `--title-version` (decimal or hex). The existing `replace-artwork`, `inspect-storage` and `edit-storage` CLI operations remain available. The source is untouched; the Program NCA is streamed and hashed, not rebuilt. A full-size output file and free disk space are still required. Retail/encrypted and multi-application NSPs are unsupported.
+
+
+### DLC recognition in Ryujinx
+
+New DLC NSPs use the NCA header content type PublicData (5), while the AddOnContent CNMT record retains Data (2). Earlier builds incorrectly used NCA Data (4), which Ryujinx's DLC manager ignores. Existing NUP archives do not need to be repacked: select DLC only in NUP → NSP and keep the existing base NSP. Old unsigned plaintext DLC NSPs can also be imported with NSP → NUP and rebuilt. Add the resulting NSP through the base game's Manage DLC dialog, rather than treating it as a standalone game.
