@@ -568,8 +568,59 @@ def nup_to_nsp(path,output,selection=None,verify=True,notify=lambda *a:None,canc
                 require(stage.resolve().is_relative_to(output.parent.resolve()) and not linked(stage),'Temporary conversion folder changed unexpectedly.')
                 shutil.rmtree(stage)
 
+def npdm_platform(data):
+    """Identify the ACID layout, not the package name or Program ID prefix.
+
+    See Switchbrew NPDM and Ryujinx Switch2Npdm: ACID magic follows the
+    RSA signature/public-key area (0x200 on Nx, 0x300 on Ounce).
+    This is a structural hint, not signature or full executable validation.
+    """
+    if len(data)<0x80 or data[:4]!=b'META':return 'Unknown'
+    off,size=struct.unpack_from('<II',data,0x78)
+    if off<0x80 or size<0x240 or off+size>len(data):return 'Unknown'
+    nx=data[off+0x200:off+0x204]==b'ACID'
+    ounce=size>=0x340 and data[off+0x300:off+0x304]==b'ACID'
+    if nx and not ounce:return 'Switch'
+    if ounce and not nx:return 'Switch 2'
+    return 'Unknown'
+
+
+def inspect_programs(package,cancel=None):
+    """Read only candidate NPDM files; never infer a missing executable."""
+    programs=[]
+    for name,source in package.files.items():
+        check(cancel)
+        if name.rsplit('/',1)[-1].lower()!='main.npdm':continue
+        item={'path':name,'program_id':None,'platform':'Unknown','id_platform':'Unknown'}
+        try:
+            require(source.size<=1024*1024,'NPDM exceeds 1 MiB inspection limit.')
+            if source.archive_entry is not None:
+                archive,index=source.archive_entry
+                data=b''.join(archive.file_chunks(index))
+            else:
+                data=source.read_small(limit=1024*1024)
+            pid=npdm_id(data)
+            require(pid!=0,'NPDM Program ID is zero.')
+            item['program_id']=f'{pid:016X}'
+            item['id_platform']={1:'Switch',4:'Switch 2'}.get(pid>>56,'Unknown')
+            item['platform']=npdm_platform(data)
+            if item['platform']!='Unknown' and item['id_platform']!='Unknown' and item['platform']!=item['id_platform']:
+                item['warning']='NPDM layout and Program ID platform prefix differ.'
+            if pid!=package.title_id:
+                item['title_id_differs']=True
+        except InterruptedError:
+            raise
+        except (ValueError,OSError,struct.error) as error:
+            item['error']=str(error)
+        programs.append(item)
+    return programs
+
+
 def inspect(path,verify=False,notify=lambda *a:None,cancel=None):
     with Archive(path,cancel) as archive:
         result=archive.inspect()
+        for info,package in zip(result['packages_info'],archive.packages):
+            info['programs']=inspect_programs(package,cancel)
+        archive.unchanged()
         if verify:archive.verify(notify)
         result['verified']=verify;result['output']=str(path);result['size']=result['archive_size'];return result
