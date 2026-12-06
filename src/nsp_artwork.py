@@ -23,6 +23,8 @@ STORAGE_FIELDS = {
     'TemporaryStorageSize': 0x3168,
 }
 STORAGE_PRESET = dict.fromkeys(STORAGE_FIELDS, 0x4000)
+DISPLAY_VERSION_OFFSET = 0x3060
+METADATA_FIELDS = {'title': 0x200, 'publisher': 0x100, 'display_version': 0x10}
 
 
 def parse_storage_size(value):
@@ -48,6 +50,64 @@ def patch_storage(nacp, overrides):
     for name, value in overrides.items():
         struct.pack_into('<Q', data, STORAGE_FIELDS[name], parse_storage_size(value))
     return bytes(data)
+
+
+def _text_field(value, size):
+    require(isinstance(value, str) and bool(value.strip()) and '\0' not in value,
+            'Metadata must be nonempty text without NUL characters.')
+    encoded = value.encode('utf-8')
+    require(len(encoded) < size, f'Metadata exceeds {size - 1} UTF-8 bytes.')
+    return encoded.ljust(size, b'\0')
+
+
+def _read_text(data):
+    return data.split(b'\0', 1)[0].decode('utf-8', 'replace')
+
+
+def metadata_values(nacp):
+    require(len(nacp) == 0x4000, 'Expected a standard 0x4000-byte NACP.')
+    localized = []
+    for slot in range(16):
+        offset = slot * 0x300
+        title = _read_text(nacp[offset:offset + 0x200])
+        publisher = _read_text(nacp[offset + 0x200:offset + 0x300])
+        if title or publisher:
+            localized.append({'slot': slot, 'title': title, 'publisher': publisher})
+    return {'display_version': _read_text(nacp[DISPLAY_VERSION_OFFSET:DISPLAY_VERSION_OFFSET + 0x10]),
+            'localized': localized}
+
+
+def validate_metadata(overrides):
+    require(set(overrides) <= METADATA_FIELDS.keys(), 'Unknown metadata field.')
+    return {name: _text_field(value, METADATA_FIELDS[name]) for name, value in overrides.items()}
+
+
+def patch_metadata(nacp, overrides):
+    values = metadata_values(nacp)
+    encoded = validate_metadata(overrides)
+    data = bytearray(nacp)
+    # Replace only explicitly selected fields, in existing populated language slots.
+    # Do not populate unused languages or modify language flags.
+    slots = [entry['slot'] for entry in values['localized']]
+    if 'title' in encoded or 'publisher' in encoded:
+        require(bool(slots), 'No populated NACP language slots; cannot edit localized text.')
+    for slot in slots:
+        at = slot * 0x300
+        if 'title' in encoded:
+            data[at:at + 0x200] = encoded['title']
+        if 'publisher' in encoded:
+            data[at + 0x200:at + 0x300] = encoded['publisher']
+    if 'display_version' in encoded:
+        data[DISPLAY_VERSION_OFFSET:DISPLAY_VERSION_OFFSET + 0x10] = encoded['display_version']
+    return bytes(data)
+
+
+def parse_title_version(value):
+    if isinstance(value, str):
+        value = int(value, 16 if value.lower().startswith('0x') else 10)
+    require(type(value) is int and 0 <= value <= 0xffffffff,
+            'Internal CNMT version must be an unsigned 32-bit integer.')
+    return value
 
 
 @contextmanager
@@ -137,7 +197,7 @@ def _validate_artwork(data):
         image.load()
 
 
-def _control_blob(control, artwork, tid, storage=None):
+def _control_blob(control, artwork, tid, storage=None, metadata=None):
     directories = set()
     files = vf.romfs_files(control[3][0][1], directories=directories)
     require('control.nacp' in files and len(files['control.nacp']) == 0x4000,
@@ -156,9 +216,14 @@ def _control_blob(control, artwork, tid, storage=None):
                 if name.startswith(folder) and re.fullmatch(r'icon_[^/]+\.dat', name[len(folder):]):
                     replaced[name] = artwork
     icons = len(replaced)
-    if storage is not None:
-        # Only the application root NACP governs this override; preserve ACD sets.
-        replaced['control.nacp'] = patch_storage(bytes(files['control.nacp']), storage)
+    if storage is not None or metadata:
+        # Only the application root NACP is edited; preserve ACD metadata.
+        nacp = bytes(files['control.nacp'])
+        if storage is not None:
+            nacp = patch_storage(nacp, storage)
+        if metadata:
+            nacp = patch_metadata(nacp, metadata)
+        replaced['control.nacp'] = nacp
     with tempfile.TemporaryDirectory(prefix='nsp-box-artwork-') as directory:
         stage = Path(directory)
         def target(name):
@@ -192,7 +257,34 @@ def inspect_storage(path, cancel=None):
                 'storage': values, 'validation': 'Control and Meta integrity checked.'}
 
 
+def inspect_metadata(path, cancel=None):
+    with _source(Path(path).absolute(), cancel) as (source, root):
+        tid, version, _, control, *_ = _layout(root)
+        files = vf.romfs_files(control[3][0][1])
+        require('control.nacp' in files, 'Missing root control.nacp.')
+        values = metadata_values(bytes(files['control.nacp']))
+        source.validate()
+        return {'packages_info': [{'index': 0, 'title_id': f'{tid:016X}', 'kind': 'base',
+                                   'version': version, 'files': 3}],
+                'metadata': values, 'title_version': version,
+                'validation': 'Control and Meta integrity checked; Program hash checked during replacement.'}
+
+
+def replace_metadata(path, output, overrides=None, artwork=None, title_version=None,
+                     verify=True, notify=lambda *a: None, cancel=None, metrics=None):
+    overrides = dict(overrides or {})
+    validate_metadata(overrides)
+    if title_version is not None:
+        title_version = parse_title_version(title_version)
+    require(bool(overrides) or artwork is not None or title_version is not None,
+            'Choose at least one metadata change or artwork.')
+    return _replace_control(path, output, artwork=artwork, metadata=overrides,
+                            title_version=title_version, verify=verify, notify=notify,
+                            cancel=cancel, metrics=metrics)
+
+
 def replace_artwork(path, output, artwork, verify=True, notify=lambda *a: None, cancel=None, metrics=None):
+    _validate_artwork(artwork)
     return _replace_control(path, output, artwork=artwork, verify=verify,
                             notify=notify, cancel=cancel, metrics=metrics)
 
@@ -206,13 +298,14 @@ def replace_storage(path, output, overrides, verify=True, notify=lambda *a: None
 
 
 def _replace_control(path, output, artwork=None, storage=None, verify=True,
-                     notify=lambda *a: None, cancel=None, metrics=None):
+                     notify=lambda *a: None, cancel=None, metrics=None,
+                     metadata=None, title_version=None):
     """Create a new NSP, preserving the original and the complete Program NCA."""
     path, output = Path(path).absolute(), Path(output).absolute()
     require(path.suffix.lower() == output.suffix.lower() == '.nsp', 'Choose NSP input and output files.')
     require(path.resolve() != output.resolve(), 'Input and output must differ.')
     require(not os.path.lexists(output), 'Output already exists; choose a new path.')
-    if storage is None or artwork is not None:
+    if artwork is not None:
         _validate_artwork(artwork)
     output.parent.mkdir(parents=True, exist_ok=True)
     temporary = output.parent / (output.name + '.' + uuid.uuid4().hex + '.partial')
@@ -221,7 +314,13 @@ def _replace_control(path, output, artwork=None, storage=None, verify=True,
         with _source(path, cancel) as (source, root):
             notify('Checking Control and Meta NCAs', 1)
             tid, version, program, control, cnmt_name, cnmt, records = _layout(root)
-            new_control, icons = _control_blob(control, artwork, tid, storage)
+            if artwork is None and storage is None and not metadata:
+                new_control, icons = fmt.Blob(bytes(control[1])), 0
+            else:
+                new_control, icons = _control_blob(control, artwork, tid, storage, metadata)
+            if title_version is not None:
+                version = title_version
+                struct.pack_into('<I', cnmt, 8, version)
             control_digest = new_control.digest()
             at = records[3][0]
             cnmt[at:at+54] = control_digest + control_digest[:16] + new_control.size.to_bytes(6, 'little')
@@ -278,11 +377,13 @@ def _replace_control(path, output, artwork=None, storage=None, verify=True,
             check(cancel)
             commit_file(temporary, output)
             created = False
-            notify('Control metadata updated' if storage is not None else 'Artwork replaced', 100)
+            notify('NSP metadata updated' if metadata is not None or storage is not None else 'Artwork replaced', 100)
             return {'output': str(output), 'size': layout.size, 'verified': bool(verify),
-                    **({'storage_overrides': storage} if storage is not None else {'icons_replaced': icons}),
+                    **({'storage_overrides': storage} if storage is not None else {}),
+                    **({'icons_replaced': icons} if artwork is not None else {}),
+                    **({'metadata_overrides': metadata, 'title_version': version} if metadata is not None else {}),
                     'title_id': f'{tid:016X}', 'version': version,
-                    'validation': 'Program NCA preserved byte-for-byte; Control and Meta NCAs rebuilt.'}
+                    'validation': 'Program NCA preserved byte-for-byte; Control and Meta integrity maintained.'}
     except (AssertionError, IndexError, KeyError, struct.error, StopIteration, RecursionError) as error:
         raise ValueError('Malformed or unsupported plaintext NSP: ' + str(error)) from error
     finally:

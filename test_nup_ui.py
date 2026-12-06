@@ -78,6 +78,23 @@ class NupInterfaceTests(unittest.TestCase):
         self.assertEqual(nsp_artwork.inspect_storage(source)['storage'],dict.fromkeys(nsp_artwork.STORAGE_FIELDS,0))
         self.assertFalse(self.errors)
 
+    def test_metadata_editor_version_without_artwork(self):
+        import engine, nsp_artwork
+        p=self.app.nup_panel
+        source=self.root/'Game.nsp'
+        engine.build(engine.find_snapshots(self.game)[0][0],source,'Test','Snapshot',verify=False)
+        p.operation.set(OPERATIONS[5]);p.changed();p.receive_drop(source)
+        self.until(lambda:not p.busy)
+        self.assertEqual(p.operation.get(),'NSP metadata')
+        self.assertIn('Snapshot',p.report.get('1.0','end'))
+        p.metadata_vars['display_version'].set('1.2.3')
+        p.start();self.until(lambda:not p.busy)
+        output=self.root/'Game-metadata.nsp'
+        self.assertTrue(output.exists(),p.status.get())
+        self.assertEqual(nsp_artwork.inspect_metadata(output)['metadata']['display_version'],'1.2.3')
+        self.assertEqual(nsp_artwork.inspect_metadata(source)['metadata']['display_version'],'Snapshot')
+        self.assertFalse(self.errors)
+
     def test_minimum_layout_and_operation_controls(self):
         app=self.app;p=app.nup_panel;app.geometry('1010x830');self.pump(.2)
         self.assertFalse(p.include_area.winfo_ismapped());self.assertFalse(p.snapshot_check.winfo_ismapped())

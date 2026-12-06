@@ -5,7 +5,7 @@ sys.path.insert(0, str(Path(__file__).parent / 'src'))
 from PIL import Image
 import engine, verify_format as vf
 from artwork import artwork_bytes
-from nsp_artwork import replace_artwork, inspect_nsp, inspect_storage, replace_storage, STORAGE_FIELDS, STORAGE_PRESET, patch_storage
+from nsp_artwork import replace_artwork, inspect_nsp, inspect_storage, replace_storage, STORAGE_FIELDS, STORAGE_PRESET, patch_storage, inspect_metadata, replace_metadata, patch_metadata, parse_title_version
 
 
 class NspArtworkTests(unittest.TestCase):
@@ -92,6 +92,58 @@ class NspArtworkTests(unittest.TestCase):
         second = self.root / 'partial.nsp'
         replace_storage(self.output, second, {'TemporaryStorageSize': '0x8000'}, verify=False)
         self.assertEqual(inspect_storage(second)['storage'], dict(STORAGE_PRESET, TemporaryStorageSize=0x8000))
+
+    def test_display_version_patch_preserves_unrelated_bytes(self):
+        nacp = bytes(range(256)) * 64
+        expected = bytearray(nacp)
+        expected[0x3060:0x3070] = b'1.2.3'.ljust(16, b'\0')
+        self.assertEqual(patch_metadata(nacp, {'display_version': '1.2.3'}), bytes(expected))
+        for value in ('', 'x'*16, 'é'*8, 'x\0y'):
+            with self.assertRaises(ValueError):
+                patch_metadata(nacp, {'display_version': value})
+        for value in (-1, 2**32, True):
+            with self.assertRaises(ValueError):
+                parse_title_version(value)
+
+    def test_localized_fields_preserve_unused_slots(self):
+        nacp = bytearray(0x4000)
+        nacp[0:4] = b'Old\0'
+        nacp[0x300:0x304] = b'Alt\0'
+        expected = bytearray(nacp)
+        for slot in (0, 1):
+            at = slot * 0x300
+            expected[at:at + 0x200] = b'New'.ljust(0x200, b'\0')
+            expected[at + 0x200:at + 0x300] = b'Pub'.ljust(0x100, b'\0')
+        self.assertEqual(patch_metadata(bytes(nacp), {'title':'New','publisher':'Pub'}), bytes(expected))
+
+    def test_metadata_repack_and_internal_version_are_independent(self):
+        before = self.source.read_bytes()
+        program, files = self.contents(self.source)
+        initial = inspect_metadata(self.source)
+        report = replace_metadata(self.source, self.output, {'display_version':'1.2.3'})
+        self.assertTrue(report['verified'])
+        new_program, new_files = self.contents(self.output)
+        self.assertEqual(program, new_program)
+        files['control.nacp'] = patch_metadata(files['control.nacp'], {'display_version':'1.2.3'})
+        self.assertEqual(files, new_files)
+        current = inspect_metadata(self.output)
+        self.assertEqual(current['metadata']['display_version'], '1.2.3')
+        self.assertEqual(current['title_version'], initial['title_version'])
+        second = self.root / 'metadata.nsp'
+        replace_metadata(self.output, second, {'title':'New','publisher':'Publisher'}, artwork=self.art, title_version='0x10000')
+        self.assertEqual(self.contents(second)[0], program)
+        values = inspect_metadata(second)
+        self.assertEqual(values['title_version'], 65536)
+        self.assertEqual(values['metadata']['display_version'], '1.2.3')
+        self.assertTrue(all(x['title']=='New' and x['publisher']=='Publisher' for x in values['metadata']['localized']))
+        self.assertEqual(self.contents(second)[1]['icon_AmericanEnglish.dat'], self.art)
+        third = self.root / 'internal-only.nsp'
+        replace_metadata(second, third, title_version=0)
+        self.assertEqual(self.contents(third), self.contents(second))
+        self.assertEqual(inspect_metadata(third)['title_version'], 0)
+        self.assertEqual(self.source.read_bytes(), before)
+        with self.assertRaises(ValueError):
+            replace_metadata(self.source, self.root / 'no-change.nsp')
 
     def test_cancel_and_no_overwrite(self):
         event = threading.Event()

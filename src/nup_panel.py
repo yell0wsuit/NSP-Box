@@ -10,7 +10,7 @@ from crop_dialog import CropDialog
 from nup_format import PRESETS, KINDS, Archive
 from ui import BG,PANEL,TEXT,MUTED,Button,Entry,Check,Panel,Progress,ui_font,AmbientFrame,AmbientLabel
 
-OPERATIONS=('Folder → NUP','NSP → NUP','NUP → Folder','NUP → NSP','Inspect / Verify','NSP artwork','NSP storage')
+OPERATIONS=('Folder → NUP','NSP → NUP','NUP → Folder','NUP → NSP','Inspect / Verify','NSP metadata','NSP storage')
 INCLUDE_GROUPS={'Base':(0,),'Updates':(1,),'DLC':(2,3)}
 
 def automatic_output(path,operation):
@@ -19,7 +19,7 @@ def automatic_output(path,operation):
     if source.name.lower() in ('exefs','romfs') and operation==OPERATIONS[0]:source=source.parent
     if operation==OPERATIONS[4]:return ''
     stem=source.name if operation==OPERATIONS[0] else source.stem
-    suffix='.nup' if operation in OPERATIONS[:2] else ('-NSP' if operation==OPERATIONS[3] else ('-artwork.nsp' if operation==OPERATIONS[5] else ('-storage.nsp' if operation==OPERATIONS[6] else '-extracted')))
+    suffix='.nup' if operation in OPERATIONS[:2] else ('-NSP' if operation==OPERATIONS[3] else ('-metadata.nsp' if operation==OPERATIONS[5] else ('-storage.nsp' if operation==OPERATIONS[6] else '-extracted')))
     candidate=source.parent/(stem+suffix);number=2
     while candidate.exists():
         candidate=source.parent/(f'{stem} ({number})'+suffix);number+=1
@@ -41,6 +41,7 @@ class NupPanel(AmbientFrame):
         self.preset=tk.StringVar(self,value='Balanced');self.large_raw=tk.BooleanVar(self,value=True);self.verify=tk.BooleanVar(self,value=True)
         self.latest_snapshot=tk.BooleanVar(self,value=True)
         self.staging_dir=tk.StringVar(self)
+        self.metadata_vars={name:tk.StringVar(self) for name in (*nsp_artwork.METADATA_FIELDS,'title_version')}
         self.storage_vars={name:tk.StringVar(self) for name in nsp_artwork.STORAGE_FIELDS}
         self.includes={name:tk.BooleanVar(self,value=True) for name in ('Base','Updates','DLC')}
         self.title_text=tk.StringVar(self);self.art_selection=None;self.art_bytes=None;self._art_editor=None
@@ -74,8 +75,8 @@ class NupPanel(AmbientFrame):
         self.reveal=tk.Frame(source.inner,bg=PANEL,height=0);self.reveal.pack(fill='x');self.reveal.pack_propagate(False)
         self.presentation_row=tk.Frame(self.reveal,bg=PANEL);self.presentation_row.place(x=0,y=14,relwidth=1)
         self.presentation_row.grid_columnconfigure(0,weight=1)
-        self.label(self.presentation_row,'Title').grid(row=0,column=0,sticky='w',pady=(9,5))
-        self.label(self.presentation_row,'Artwork').grid(row=0,column=1,columnspan=2,sticky='w',padx=(10,0),pady=(9,5))
+        self.title_label=self.label(self.presentation_row,'Title');self.title_label.grid(row=0,column=0,sticky='w',pady=(9,5))
+        self.art_label=self.label(self.presentation_row,'Artwork');self.art_label.grid(row=0,column=1,columnspan=2,sticky='w',padx=(10,0),pady=(9,5))
         self.title_entry=Entry(self.presentation_row,textvariable=self.title_text,placeholder='Detected automatically');self.title_entry.grid(row=1,column=0,sticky='ew')
         self.art_button=Button(self.presentation_row,'Add cover',self.pick_art,self.motion,width=128,height=39,kind='crop');self.art_button.grid(row=1,column=1,padx=(10,0))
         self.clear_art_button=Button(self.presentation_row,'Clear',self.clear_art,self.motion,width=58,height=39,quiet=True);self.clear_art_button.grid(row=1,column=2,padx=(4,0))
@@ -92,6 +93,14 @@ class NupPanel(AmbientFrame):
         self.snapshot_options=tk.Frame(self.include_area,bg=PANEL)
         self.snapshot_check=Check(self.snapshot_options,'Keep latest game snapshot only (smaller)',self.latest_snapshot,kind='package-folder');self.snapshot_check.pack(anchor='w',fill='x')
         self.snapshot_hint=self.label(self.snapshot_options,'Merge base + newest update; keep base-only files.',justify='left');self.snapshot_hint.pack(anchor='w',pady=(4,10))
+        self.metadata_area=tk.Frame(packages.inner,bg=PANEL)
+        self.metadata_area.grid_columnconfigure(1,weight=1)
+        self.metadata_controls=[]
+        for i,(name,label) in enumerate((('title','Title'),('publisher','Publisher'),('display_version','Display version'),('title_version','CNMT version (advanced)'))):
+            self.label(self.metadata_area,label,size=9).grid(row=i,column=0,sticky='w',padx=(0,8))
+            entry=Entry(self.metadata_area,textvariable=self.metadata_vars[name],placeholder='Leave blank to keep original')
+            entry.grid(row=i,column=1,sticky='ew',pady=2);self.metadata_controls.append(entry)
+        self.controls.extend(self.metadata_controls)
         self.storage_area=tk.Frame(packages.inner,bg=PANEL)
         self.storage_area.grid_columnconfigure(1,weight=1)
         self.storage_controls=[]
@@ -149,7 +158,9 @@ class NupPanel(AmbientFrame):
         self.report.configure(state='normal');self.report.delete('1.0','end');self.report.insert('1.0',text);self.report.configure(state='disabled')
     def source_key(self):return (self.operation.get(),self.input.get().strip())
     def input_changed(self,*args):
-        self.prepared=None;self.catalog=[];self.catalog_source=None;self.update_destination();self.update_controls()
+        self.prepared=None;self.catalog=[];self.catalog_source=None
+        for var in self.metadata_vars.values():var.set('')
+        self.update_destination();self.update_controls()
         if not self.busy:
             self.status.set('Press Enter to inspect this source.' if self.input.get().strip() else 'Choose a folder or package to begin.')
             self.report_text('Choose and inspect a source to see its available Base, Updates and DLC content.')
@@ -165,7 +176,9 @@ class NupPanel(AmbientFrame):
     def choose_preset(self,value):self.preset.set(value);self.update_controls()
     def changed(self):
         if self.busy:return
-        self.catalog=[];self.catalog_source=None;self.prepared=None;self.update_destination();self.update_controls()
+        self.catalog=[];self.catalog_source=None;self.prepared=None
+        for var in self.metadata_vars.values():var.set('')
+        self.update_destination();self.update_controls()
         def step(height):
             self.reveal_height=height
             pixels=round(height)
@@ -204,6 +217,11 @@ class NupPanel(AmbientFrame):
     def update_controls(self):
         packing=self.operation.get() in OPERATIONS[:2];folder=self.operation.get()==OPERATIONS[0]
         self.refresh_includes()
+        metadata_mode=self.operation.get()==OPERATIONS[5]
+        if metadata_mode:self.metadata_area.pack(fill='x',before=self.report)
+        else:self.metadata_area.pack_forget()
+        for control in self.metadata_controls:
+            control.configure(state='normal' if metadata_mode and not self.busy and self.catalog_source==self.source_key() else 'disabled')
         storage_mode=self.operation.get()==OPERATIONS[6]
         if storage_mode:self.storage_area.pack(fill='x',before=self.report)
         else:self.storage_area.pack_forget()
@@ -218,6 +236,16 @@ class NupPanel(AmbientFrame):
         self.large_check.configure(state='normal' if packing and not self.busy else 'disabled')
         self.snapshot_check.configure(state='normal' if folder and not self.busy and self.includes['Updates'].get() else 'disabled')
         for control in self.include_checks:control.configure(state='disabled' if self.busy or self.operation.get()==OPERATIONS[4] else 'normal')
+        if metadata_mode:
+            self.title_label.grid_remove();self.title_entry.grid_remove()
+            self.art_label.grid_configure(column=0,columnspan=2,padx=0)
+            self.art_button.grid_configure(column=0,sticky='w',padx=0)
+            self.clear_art_button.grid_configure(column=1,sticky='w')
+        else:
+            self.title_label.grid();self.title_entry.grid()
+            self.art_label.grid_configure(column=1,columnspan=2,padx=(10,0))
+            self.art_button.grid_configure(column=1,sticky='',padx=(10,0))
+            self.clear_art_button.grid_configure(column=2,sticky='')
         self.title_entry.configure(state='normal' if folder and not self.busy else 'disabled')
         for control in (self.art_button,self.clear_art_button):control.configure(state='normal' if (folder or self.operation.get()==OPERATIONS[5]) and not self.busy else 'disabled')
     def pick_staging(self):
@@ -233,7 +261,7 @@ class NupPanel(AmbientFrame):
         path=Path(path)
         if path.suffix.lower() in IMAGE_EXTENSIONS:
             if self.operation.get() in (OPERATIONS[0],OPERATIONS[5]):self.set_art(path)
-            else:self.status.set('Artwork is available for Folder → NUP and NSP artwork.')
+            else:self.status.set('Artwork is available for Folder → NUP and NSP metadata.')
             return
         if path.is_dir():self.operation.set(OPERATIONS[0])
         elif path.suffix.lower()=='.nsp':
@@ -287,7 +315,7 @@ class NupPanel(AmbientFrame):
                 return {'packages_info':[{'index':i,'title_id':f'{p.title_id:016X}','kind':KINDS[p.kind],'version':p.version,'files':len(p.files)} for i,p in enumerate(packages)],'uncompressed':sum(s.size for p in packages for s in p.files.values()),'_prepared':prepared}
             if op==OPERATIONS[1]:
                 with tools.nsp_packages(path,self.cancel_event,notify,deep=False) as packages:return {'packages_info':[{'index':i,'title_id':f'{p.title_id:016X}','kind':KINDS[p.kind],'version':p.version,'files':len(p.files)} for i,p in enumerate(packages)],'validation':'Package index only; full source integrity checked during conversion.'}
-            if op==OPERATIONS[5]:return nsp_artwork.inspect_nsp(path,self.cancel_event)
+            if op==OPERATIONS[5]:return nsp_artwork.inspect_metadata(path,self.cancel_event)
             if op==OPERATIONS[6]:return nsp_artwork.inspect_storage(path,self.cancel_event)
             return tools.inspect(path,cancel=self.cancel_event)
         def indexed(notify):
@@ -299,7 +327,15 @@ class NupPanel(AmbientFrame):
         if not path:self.status.set('Choose an input first.');return
         if op!=OPERATIONS[4] and self.catalog_source!=self.source_key():self.scan();return
         if op not in OPERATIONS[4:] and not kinds:self.status.set('Select at least one of Base, Updates or DLC.');return
-        if op==OPERATIONS[5] and self.art_bytes is None:self.status.set('Add and crop artwork first.');return
+        metadata={};title_version=None
+        if op==OPERATIONS[5]:
+            try:
+                metadata={name:self.metadata_vars[name].get() for name in nsp_artwork.METADATA_FIELDS if self.metadata_vars[name].get().strip()}
+                nsp_artwork.validate_metadata(metadata)
+                raw_version=self.metadata_vars['title_version'].get().strip()
+                if raw_version:title_version=nsp_artwork.parse_title_version(raw_version)
+                if not metadata and title_version is None and self.art_bytes is None:raise ValueError('Choose at least one metadata change or artwork.')
+            except ValueError as error:self.status.set(str(error));return
         storage={}
         if op==OPERATIONS[6]:
             try:storage={name:nsp_artwork.parse_storage_size(var.get().strip()) for name,var in self.storage_vars.items()}
@@ -318,7 +354,7 @@ class NupPanel(AmbientFrame):
                 with Archive(path,self.cancel_event) as archive:selection=[i for i,p in enumerate(archive.packages) if p.kind in kinds]
                 return tools.extract(path,output,selection=selection,**common)
             if op==OPERATIONS[3]:return tools.nup_to_nsp(path,output,include_kinds=kinds,verify=verify,staging_dir=staging,metrics=notify.metrics,**common)
-            if op==OPERATIONS[5]:return nsp_artwork.replace_artwork(path,output,artwork,verify=verify,metrics=notify.metrics,**common)
+            if op==OPERATIONS[5]:return nsp_artwork.replace_metadata(path,output,metadata,artwork=artwork,title_version=title_version,verify=verify,metrics=notify.metrics,**common)
             if op==OPERATIONS[6]:return nsp_artwork.replace_storage(path,output,storage,verify=verify,metrics=notify.metrics,**common)
             return tools.inspect(path,verify=verify,**common)
         self.worker(call,'done')
@@ -331,6 +367,12 @@ class NupPanel(AmbientFrame):
         if 'source_size' in data and data['source_size']:lines.append(f'Size change: {(1-data["size"]/data["source_size"])*100:.1f}% smaller (includes container overhead)')
         if 'verified' in data:lines.append('Integrity: '+('verified' if data['verified'] else 'structure checked / full readback skipped'))
         if 'output' in data:lines.append('\n'+data['output'])
+        if 'metadata' in data:
+            current=data['metadata'];lines.append('Display version: '+current['display_version'])
+            for entry in current['localized'][:1]:lines.append('Title: '+entry['title']+'\nPublisher: '+entry['publisher'])
+            lines.append('Populated language slots: '+str(len(current['localized']))+' · title/publisher overrides replace these slots.')
+        for name,value in data.get('metadata_overrides',{}).items():lines.append(f'{name}: {value}')
+        if 'title_version' in data:lines.append(f'Internal CNMT version: {data["title_version"]:,}')
         if 'icons_replaced' in data:lines.append(f'Artwork icons written: {data["icons_replaced"]}')
         for name,value in data.get('storage',data.get('storage_overrides',{})).items():
             lines.append(f'{name}: {value:#x} ({value:,} bytes)')
@@ -361,7 +403,7 @@ class NupPanel(AmbientFrame):
                         self.prepared=data.get('_prepared');self.catalog=data.get('packages_info',[]);self.catalog_source=data['_source_key']
                         if self.operation.get()==OPERATIONS[6]:
                             for name,value in data['storage'].items():self.storage_vars[name].set(f'{value:#x}')
-                        self.update_controls();self.status.set('Edit byte counts or choose the test preset, then run.' if self.operation.get()==OPERATIONS[6] else ('Choose artwork, then run replacement.' if self.operation.get()==OPERATIONS[5] else f'{len(self.catalog)} package(s) found · choose what to include.'))
+                        self.update_controls();self.status.set('Edit byte counts or choose the test preset, then run.' if self.operation.get()==OPERATIONS[6] else ('Enter metadata overrides or choose artwork, then run.' if self.operation.get()==OPERATIONS[5] else f'{len(self.catalog)} package(s) found · choose what to include.'))
                     else:
                         self.progress['value']=100;self.status.set('Operation complete · '+('integrity verified' if data.get('verified') else 'verification skipped'))
                         self.last_output=Path(data['output']);self.open_button.configure(state='normal')
