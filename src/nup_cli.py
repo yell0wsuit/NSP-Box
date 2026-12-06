@@ -8,14 +8,18 @@ from nup_format import PRESETS
 
 def main(argv):
     parser=argparse.ArgumentParser(description='NSP Box NUP tools (experimental).')
-    parser.add_argument('--nup-operation',required=True,choices=('pack','nsp-to-nup','extract','nup-to-nsp','inspect','verify','replace-artwork','inspect-storage','edit-storage'))
+    parser.add_argument('--nup-operation',required=True,choices=('pack','nsp-to-nup','extract','nup-to-nsp','inspect','verify','replace-artwork','inspect-storage','edit-storage','inspect-metadata','edit-metadata'))
     parser.add_argument('--input',type=Path,required=True);parser.add_argument('--output',type=Path)
     parser.add_argument('--preset',choices=tuple(PRESETS),default='Balanced')
     parser.add_argument('--large-files-raw',action=argparse.BooleanOptionalAction,default=True)
     parser.add_argument('--latest-snapshot',action=argparse.BooleanOptionalAction,default=True,help='Folder packing: keep one latest game snapshot; --no-latest-snapshot archives all game versions.')
     parser.add_argument('--verify',action=argparse.BooleanOptionalAction,default=True)
     parser.add_argument('--staging-dir',type=Path,help='Existing temporary storage folder for NUP-to-NSP (default: beside output).')
-    parser.add_argument('--artwork',type=Path,help='Image for replace-artwork (center square crop).')
+    parser.add_argument('--artwork',type=Path,help='Image for replace-artwork or edit-metadata (center square crop).')
+    parser.add_argument('--title',help='Override title in populated NACP language slots.')
+    parser.add_argument('--publisher',help='Override publisher in populated NACP language slots.')
+    parser.add_argument('--display-version',help='Human-readable NACP version (15 UTF-8 bytes max).')
+    parser.add_argument('--title-version',type=nsp_artwork.parse_title_version,help='Advanced: internal CNMT uint32 version (decimal or hex).')
     parser.add_argument('--storage-preset',action='store_true',help='Set all three storage fields to 0x4000 (test preset).')
     parser.add_argument('--user-save-size',type=nsp_artwork.parse_storage_size)
     parser.add_argument('--user-journal-size',type=nsp_artwork.parse_storage_size)
@@ -26,13 +30,20 @@ def main(argv):
     try:
         op=args.nup_operation
         if args.staging_dir is not None and op!='nup-to-nsp':raise ValueError('--staging-dir is only supported for nup-to-nsp.')
-        if op in ('pack','nsp-to-nup','extract','nup-to-nsp','replace-artwork','edit-storage') and args.output is None:raise ValueError('Choose --output.')
-        if args.artwork is not None and op!='replace-artwork':raise ValueError('--artwork is only supported for replace-artwork.')
+        if op in ('pack','nsp-to-nup','extract','nup-to-nsp','replace-artwork','edit-storage','edit-metadata') and args.output is None:raise ValueError('Choose --output.')
+        if args.artwork is not None and op not in ('replace-artwork','edit-metadata'):raise ValueError('--artwork requires replace-artwork or edit-metadata.')
+        metadata={name:getattr(args,name) for name in nsp_artwork.METADATA_FIELDS if getattr(args,name) is not None}
+        if (metadata or args.title_version is not None) and op!='edit-metadata':raise ValueError('Metadata options require edit-metadata.')
         storage = dict(nsp_artwork.STORAGE_PRESET) if args.storage_preset else {}
         storage.update({name: value for name, value in zip(nsp_artwork.STORAGE_FIELDS,
             (args.user_save_size,args.user_journal_size,args.temporary_storage_size)) if value is not None})
         if storage and op!='edit-storage':raise ValueError('Storage options require edit-storage.')
-        if op=='inspect-storage':result=nsp_artwork.inspect_storage(args.input)
+        if op=='inspect-metadata':result=nsp_artwork.inspect_metadata(args.input)
+        elif op=='edit-metadata':
+            def notify(stage,value):
+                if args.progress and sys.stderr:print(f'{stage}: {value:.1f}%',file=sys.stderr,flush=True)
+            result=nsp_artwork.replace_metadata(args.input,args.output,metadata,artwork=artwork_bytes(args.artwork) if args.artwork is not None else None,title_version=args.title_version,verify=args.verify,notify=notify)
+        elif op=='inspect-storage':result=nsp_artwork.inspect_storage(args.input)
         elif op=='edit-storage':
             def notify(stage,value):
                 if args.progress and sys.stderr:print(f'{stage}: {value:.1f}%',file=sys.stderr,flush=True)

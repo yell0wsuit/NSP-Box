@@ -196,3 +196,15 @@ report; review its paths before sharing. GUI inspection does not write reports.
 
 Use only content you have the right to use. No games, firmware, retail keys or
 emulator binaries are included. Existing lawful-use and ownership notices apply.
+
+
+## NSP metadata editor
+
+NUP Tools → NSP metadata (formerly NSP artwork) inspects and edits a supported unsigned plaintext single-application NSP. The current display version, first populated localized title/publisher and internal CNMT version are reported. Leave override fields blank to keep existing values. Title/publisher overrides replace their respective fields across populated root NACP language slots; unused slots and ACD NACP data stay unchanged. Artwork is optional; existing icons stay unchanged unless a new cover is selected. The display version is limited to 15 UTF-8 bytes. The advanced CNMT version is an independent unsigned 32-bit number, unchanged by default.
+
+```sh
+NSP-Box.exe --nup-operation inspect-metadata --input Game.nsp
+NSP-Box.exe --nup-operation edit-metadata --input Game.nsp --output Game-metadata.nsp --display-version 1.2.3 --progress
+```
+
+Optional switches: `--title`, `--publisher`, `--artwork`, `--title-version` (decimal or hex). The existing `replace-artwork`, `inspect-storage` and `edit-storage` CLI operations remain available. The source is untouched; the Program NCA is streamed and hashed, not rebuilt. A full-size output file and free disk space are still required. Retail/encrypted and multi-application NSPs are unsupported.
