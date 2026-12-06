@@ -1,11 +1,11 @@
 """Artwork replacement regressions using synthetic unsigned NSPs."""
 from pathlib import Path
-import mmap, struct, sys, tempfile, threading, unittest
+import mmap, struct, sys, tempfile, threading, unittest, zlib, random
 sys.path.insert(0, str(Path(__file__).parent / 'src'))
 from PIL import Image
 import engine, verify_format as vf
 from artwork import artwork_bytes
-from nsp_artwork import replace_artwork, inspect_nsp, inspect_storage, replace_storage, STORAGE_FIELDS, STORAGE_PRESET, patch_storage, inspect_metadata, replace_metadata, patch_metadata, parse_title_version
+from nsp_artwork import replace_artwork, inspect_nsp, inspect_storage, replace_storage, STORAGE_FIELDS, STORAGE_PRESET, patch_storage, inspect_metadata, replace_metadata, patch_metadata, parse_title_version, metadata_values
 
 
 class NspArtworkTests(unittest.TestCase):
@@ -115,6 +115,93 @@ class NspArtworkTests(unittest.TestCase):
         changed = patch_metadata(bytes(nacp), {'display_version':'1.2.3'})
         self.assertEqual(changed[:0x3000], bytes(nacp[:0x3000]))
         self.assertEqual(changed[0x3215], 1)
+
+    @staticmethod
+    def compressed_nacp(raw):
+        compressor = zlib.compressobj(level=9, wbits=-15)
+        payload = compressor.compress(raw) + compressor.flush()
+        assert len(payload) <= 0x2ffe
+        nacp = bytearray(0x4000)
+        nacp[:2] = struct.pack('<H', len(payload))
+        nacp[2:2+len(payload)] = payload
+        nacp[0x3215] = 1
+        return bytes(nacp)
+
+    def test_compressed_titles_32_slots_and_preserve_other_fields(self):
+        raw = bytearray(0x6000)
+        raw[:4] = b'Old\0'
+        raw[0x200:0x204] = b'Pub\0'
+        at = 31 * 0x300
+        raw[at:at+4] = b'Alt\0'
+        original = bytearray(self.compressed_nacp(raw))
+        original[0x3070:0x3078] = bytes(range(8))
+        original = bytes(original)
+        values = metadata_values(original)
+        self.assertEqual(values['language_capacity'], 32)
+        self.assertIsNone(values['titles_error'])
+        self.assertEqual([x['slot'] for x in values['localized']], [0,31])
+        changed = patch_metadata(original, {'title':'新しい'})
+        self.assertEqual(changed[0x3000:], original[0x3000:])
+        size = struct.unpack_from('<H', changed)[0]
+        expected = bytearray(raw)
+        for offset in (0,at):
+            expected[offset:offset+0x200] = '新しい'.encode().ljust(0x200,b'\0')
+        self.assertEqual(zlib.decompress(changed[2:2+size], -15), expected)
+        self.assertEqual(patch_metadata(changed, {'title':'新しい'}), changed)
+        version = patch_metadata(original, {'display_version':'1.2.1'})
+        self.assertEqual(version[:0x3000], original[:0x3000])
+
+    def test_compressed_title_invalid_streams_and_unknown_format(self):
+        for raw in (bytes(0x3000), bytes(0x6001), bytes(0x20000)):
+            bad = self.compressed_nacp(raw)
+            self.assertIsNotNone(metadata_values(bad)['titles_error'])
+            with self.assertRaises(ValueError):
+                patch_metadata(bad, {'title':'New'})
+        valid = bytearray(self.compressed_nacp(bytes(0x6000)))
+        size = struct.unpack_from('<H', valid)[0]
+        for wrong_size in (0, 0x2fff, size-1, size+1):
+            bad = bytearray(valid)
+            struct.pack_into('<H', bad, 0, wrong_size)
+            self.assertIsNotNone(metadata_values(bad)['titles_error'])
+        valid[0x3215] = 2
+        self.assertIsNotNone(metadata_values(valid)['titles_error'])
+        with self.assertRaisesRegex(ValueError, 'Unknown'):
+            patch_metadata(valid, {'publisher':'New'})
+        self.assertEqual(patch_metadata(valid, {'display_version':'1'})[:0x3000], valid[:0x3000])
+
+    def test_compressed_title_overflow_refused(self):
+        rng = random.Random(1)
+        raw = bytearray(0x6000)
+        # Nearly incompressible publisher bytes plus part of each title,
+        # while the rest of each title is highly compressible.
+        # Exercise the capacity guard directly with a valid-length block.
+        from nsp_artwork import _encode_titles
+        with self.assertRaisesRegex(ValueError, 'storage capacity'):
+            _encode_titles(rng.randbytes(len(raw)), 1)
+
+    def test_compressed_metadata_repack_preserves_program(self):
+        import nup_tools as nt, nup_format as nf
+        raw = bytearray(0x6000)
+        raw[:4] = b'Old\0'
+        raw[31*0x300:31*0x300+4] = b'Alt\0'
+        nacp = self.compressed_nacp(raw)
+        with nt.nsp_packages(self.source) as packages:
+            package = packages[0]
+            package.metadata = [(t,d) for t,d in package.metadata if t!=2] + [(2,nacp)]
+            nup = self.root/'compressed.nup'
+            nf.pack(packages,nup)
+        source = self.root/'compressed.nsp'
+        nt.nup_to_nsp(nup,source)
+        self.assertEqual(inspect_metadata(source)['metadata']['language_capacity'],32)
+        program, files = self.contents(source)
+        replace_metadata(source,self.output,{'title':'New','publisher':'Publisher'})
+        new_program, new_files = self.contents(self.output)
+        self.assertEqual(new_program,program)
+        self.assertEqual(new_files['control.nacp'][0x3000:],files['control.nacp'][0x3000:])
+        values = inspect_metadata(self.output)['metadata']
+        self.assertEqual(values['titles_data_format'],1)
+        self.assertEqual([x['slot'] for x in values['localized']],[0,31])
+        self.assertTrue(all(x['title']=='New' and x['publisher']=='Publisher' for x in values['localized']))
 
     def test_localized_fields_preserve_unused_slots(self):
         nacp = bytearray(0x4000)

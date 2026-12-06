@@ -225,3 +225,8 @@ References: https://switchbrew.org/wiki/CNMT, https://switchbrew.org/wiki/NCM_se
 ### Switch 2 Edition upgrade packs
 
 NUP package ownership validation accepts an NX upgrade pack alongside its exact Ounce upgraded program: the DLC ID remains on platform 01, while the Program ID changes the platform byte to 04 and adds the DLC index. See https://switchbrew.org/wiki/Switch_2:_Title_list/Games. The exception is directional and requires the matching index; unrelated DLC and cross-platform updates remain rejected. Both original IDs are preserved. This is a bundle-validation fix only, not native Switch 2 Edition application/upgrade loading or RomFS layering support. The separate DLC NSP continues to identify its original NX application in its CNMT.
+
+
+### Compressed NACP titles
+
+The NSP metadata inspector/editor supports TitlesDataFormat 0 (16 uncompressed entries) and 1 (32 entries, raw DEFLATE). Format1 stores a little-endian uint16 compressed length and at most 0x2FFE bytes of compressed data, inflating to exactly 0x6000 bytes. Edits keep the original format, populated slots and unrelated NACP bytes. Unknown, malformed or oversized title blocks cannot be edited; display-version, storage and artwork operations remain independent. No additional dependency is required. See https://switchbrew.org/wiki/NACP_Format and https://github.com/switchbrew/libnx/issues/714. Folder packing/presentation overrides are unchanged by this editor update.
