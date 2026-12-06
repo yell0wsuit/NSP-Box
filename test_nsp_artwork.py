@@ -105,6 +105,17 @@ class NspArtworkTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 parse_title_version(value)
 
+    def test_compressed_titles_cannot_be_overwritten_as_utf8(self):
+        nacp = bytearray(0x4000)
+        nacp[:6] = b'\x04\x00\xaa\xbb\xcc\xdd'
+        nacp[0x3215] = 1
+        for name in ('title','publisher'):
+            with self.assertRaisesRegex(ValueError, 'title format'):
+                patch_metadata(bytes(nacp), {name:'New'})
+        changed = patch_metadata(bytes(nacp), {'display_version':'1.2.3'})
+        self.assertEqual(changed[:0x3000], bytes(nacp[:0x3000]))
+        self.assertEqual(changed[0x3215], 1)
+
     def test_localized_fields_preserve_unused_slots(self):
         nacp = bytearray(0x4000)
         nacp[0:4] = b'Old\0'

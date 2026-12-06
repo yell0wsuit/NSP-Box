@@ -67,14 +67,16 @@ def _read_text(data):
 def metadata_values(nacp):
     require(len(nacp) == 0x4000, 'Expected a standard 0x4000-byte NACP.')
     localized = []
-    for slot in range(16):
+    titles_format = nacp[0x3215]
+    # Format1 stores compressed title data, not fixed-width UTF-8 entries.
+    for slot in range(16 if titles_format == 0 else 0):
         offset = slot * 0x300
         title = _read_text(nacp[offset:offset + 0x200])
         publisher = _read_text(nacp[offset + 0x200:offset + 0x300])
         if title or publisher:
             localized.append({'slot': slot, 'title': title, 'publisher': publisher})
     return {'display_version': _read_text(nacp[DISPLAY_VERSION_OFFSET:DISPLAY_VERSION_OFFSET + 0x10]),
-            'localized': localized}
+            'localized': localized, 'titles_data_format': titles_format}
 
 
 def validate_metadata(overrides):
@@ -90,6 +92,8 @@ def patch_metadata(nacp, overrides):
     # Do not populate unused languages or modify language flags.
     slots = [entry['slot'] for entry in values['localized']]
     if 'title' in encoded or 'publisher' in encoded:
+        require(values['titles_data_format'] == 0,
+                'Compressed or unknown NACP title format: title/publisher editing is unsupported; other metadata can still be edited.')
         require(bool(slots), 'No populated NACP language slots; cannot edit localized text.')
     for slot in slots:
         at = slot * 0x300
@@ -167,7 +171,7 @@ def _layout(root):
         at = 0x20 + extra + i * 0x38
         digest = bytes(cnmt[at:at+32])
         name = bytes(cnmt[at+32:at+48]).hex() + '.nca'
-        size = int.from_bytes(cnmt[at+48:at+54], 'little')
+        size = int.from_bytes(cnmt[at+48:at+53], 'little')
         kind = cnmt[at+54]
         require(kind in (1, 3) and kind not in records, 'Unexpected CNMT content record.')
         entry = program if kind == 1 else control
@@ -323,7 +327,8 @@ def _replace_control(path, output, artwork=None, storage=None, verify=True,
                 struct.pack_into('<I', cnmt, 8, version)
             control_digest = new_control.digest()
             at = records[3][0]
-            cnmt[at:at+54] = control_digest + control_digest[:16] + new_control.size.to_bytes(6, 'little')
+            cnmt[at:at+53] = control_digest + control_digest[:16] + fmt.cnmt_size_field(new_control.size)
+            # Preserve the original ContentAttributes, ContentType and IdOffset.
             cnmt[-32:] = fmt.sha(cnmt[:-32])
             new_meta = fmt.nca([fmt.pfs_section(fmt.filesystem([(cnmt_name, bytes(cnmt))]))], tid, 1, 0)
             meta_digest = new_meta.digest()

@@ -168,12 +168,13 @@ def _verify_region(buf,snapshot,inventory,notify,source_hashes=None,file_hash=No
     notify('Comparing source files',99)
     meta=next(v for v in parsed.values() if v[1]==1)
     cnmt=next(iter(verifier.partition(meta[2][0][1]).values()))
-    tid,ver,ctype,_,extra,count=verifier.u('QIBBHH',cnmt)
+    tid,ver,ctype,platform,extra,count=verifier.u('QIBBHH',cnmt)
     verifier.require(tid==snapshot.title_id and ver==snapshot.version and ctype==0x80,'CNMT title or version')
+    verifier.require(platform in (0,1),'Unknown CNMT platform')
     verifier.require(verifier.digest(cnmt[:-32])==bytes(cnmt[-32:]),'CNMT digest')
     for i in range(count):
         at=0x20+extra+i*0x38;digest=bytes(cnmt[at:at+32]);nid=bytes(cnmt[at+32:at+48]).hex()
-        size=int.from_bytes(cnmt[at+48:at+54],'little');data=ncas[nid+'.nca']
+        size=int.from_bytes(cnmt[at+48:at+53],'little');data=ncas[nid+'.nca']
         verifier.require(len(data)==size and nca_hashes[nid+'.nca']==digest,'CNMT content record')
     control=next(v for v in parsed.values() if v[1]==2)
     cfiles=verifier.romfs_files(control[2][0][1]);verifier.require('control.nacp' in cfiles)
@@ -220,7 +221,7 @@ def build(snapshot,output,title,display_version,artwork_path=None,verify=True,no
         phase[:]=[2,3,'Preparing artwork and metadata'];notify(phase[2],2)
         control=fmt.nca([fmt.romfs_section(fmt.romfs(Path(tmp),[]))],snapshot.title_id,2,distribution)
         def make_meta(records):
-            cnmt=bytearray(0x20);struct.pack_into('<QIBBHHH',cnmt,0,snapshot.title_id,snapshot.version,0x80,0,16,len(records),0)
+            cnmt=bytearray(0x20);struct.pack_into('<QIBBHHH',cnmt,0,snapshot.title_id,snapshot.version,0x80,fmt.cnmt_platform(snapshot.title_id),16,len(records),0)
             cnmt+=fmt.pack('QII',snapshot.title_id+0x800,0,0)+b''.join(records);cnmt+=fmt.sha(cnmt)
             return fmt.nca([fmt.pfs_section(fmt.filesystem([(f'Application_{snapshot.title_id:016x}.cnmt',bytes(cnmt))]))],snapshot.title_id,1,distribution)
         temp_path=output.parent/(output.name+'.'+uuid.uuid4().hex[:10]+'.partial')

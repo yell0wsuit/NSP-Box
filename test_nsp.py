@@ -4,7 +4,7 @@ from collections import Counter
 from unittest.mock import patch
 import json,mmap,struct,sys,tempfile,threading,unittest
 sys.path.insert(0,str(Path(__file__).parent/'src'))
-import engine,verify_format as reader
+import engine,verify_format as reader,container_format as fmt
 from app import cli
 from PIL import Image
 
@@ -32,6 +32,9 @@ class NspTests(unittest.TestCase):
             contents=reader.partition(reader.Region(mm));self.assertEqual(len(contents),3)
             self.assertEqual({b[0x205] for b in contents.values()},{0,1,2})
             self.assertTrue(all(b[0x204]==0 for b in contents.values()))
+            meta=next(reader.nca_sections(b) for b in contents.values() if b[0x205]==1)
+            cnmt=next(iter(reader.partition(meta[2][0][1]).values()))
+            self.assertEqual(cnmt[0xD],1)  # Ounce, not Nx
             control=next(reader.nca_sections(b) for b in contents.values() if b[0x205]==2)
             files=reader.romfs_files(control[2][0][1])
             self.assertEqual(bytes(files['icon_AmericanEnglish.dat']),engine.artwork_bytes(self.art))
@@ -40,6 +43,19 @@ class NspTests(unittest.TestCase):
             self.assertEqual(nacp[0x3060:0x3070].split(b'\0')[0],b'1.0')
         checked=engine.verify_image(self.output,self.snapshot,engine.source_inventory(self.snapshot.root),lambda *a:None,None)
         self.assertEqual(len(checked),4)
+    def test_modern_cnmt_record_layout(self):
+        digest=bytes(range(32))
+        size=0x123456789a
+        record=fmt.cnmt_record(digest,size,3,id_offset=7,attributes=0xa5)
+        self.assertEqual(len(record),0x38)
+        self.assertEqual(record[:0x20],digest)
+        self.assertEqual(record[0x20:0x30],digest[:16])
+        self.assertEqual(record[0x30:0x35],size.to_bytes(5,'little'))
+        self.assertEqual(record[0x35:],bytes([0xa5,3,7]))
+        self.assertEqual(fmt.cnmt_platform(0x0100111122220000),0)
+        self.assertEqual(fmt.cnmt_platform(0x0400111122220000),1)
+        with self.assertRaises(ValueError):fmt.cnmt_record(digest,1<<40,3)
+
     def test_nsp_streaming_has_bounded_reads_and_no_intermediate_container(self):
         inputs=set(engine.source_inventory(self.snapshot.root));original=Path.open
         reads=Counter();created=[]

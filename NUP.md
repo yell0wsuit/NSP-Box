@@ -213,3 +213,10 @@ Optional switches: `--title`, `--publisher`, `--artwork`, `--title-version` (dec
 ### DLC recognition in Ryujinx
 
 New DLC NSPs use the NCA header content type PublicData (5), while the AddOnContent CNMT record retains Data (2). Earlier builds incorrectly used NCA Data (4), which Ryujinx's DLC manager ignores. Existing NUP archives do not need to be repacked: select DLC only in NUP → NSP and keep the existing base NSP. Old unsigned plaintext DLC NSPs can also be imported with NSP → NUP and rebuilt. Add the resulting NSP through the base game's Manage DLC dialog, rather than treating it as a standalone game.
+
+
+### Format accuracy (Switchbrew reference)
+
+Modern CNMT content records use a five-byte size and separate ContentAttributes, ContentType and IdOffset bytes. Synthetic CNMTs use Ounce platform 1 for 04-prefixed IDs, Nx platform 0 otherwise. Existing small synthetic records with zero attributes remain readable. Content larger than the modern 40-bit size is unsupported. Metadata edits retain the original content attributes and refuse localized title/publisher changes when NACP TitlesDataFormat is compressed or unknown; display version and other unrelated edits remain available.
+
+References: https://switchbrew.org/wiki/CNMT, https://switchbrew.org/wiki/NCM_services, https://switchbrew.org/wiki/NACP, https://switchbrew.org/wiki/Switch_2:_Title_list/Games. Switch 2 Edition upgrade Program IDs may end in nonzero indices. This change deliberately does not normalize the NPDM Program ID or infer the original application/upgrade CNMT mapping. Reconstructed unsigned plaintext snapshots are not equivalent to original Nintendo installation packages; original CNMT/NACP and complete content sets are required to resolve multi-program and upgrade identity correctly.

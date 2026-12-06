@@ -370,7 +370,8 @@ class NupPanel(AmbientFrame):
         if 'metadata' in data:
             current=data['metadata'];lines.append('Display version: '+current['display_version'])
             for entry in current['localized'][:1]:lines.append('Title: '+entry['title']+'\nPublisher: '+entry['publisher'])
-            lines.append('Populated language slots: '+str(len(current['localized']))+' · title/publisher overrides replace these slots.')
+            if current.get('titles_data_format',0):lines.append('Compressed or unknown title format · title/publisher overrides unsupported.')
+            else:lines.append('Populated language slots: '+str(len(current['localized']))+' · title/publisher overrides replace these slots.')
         for name,value in data.get('metadata_overrides',{}).items():lines.append(f'{name}: {value}')
         if 'title_version' in data:lines.append(f'Internal CNMT version: {data["title_version"]:,}')
         if 'icons_replaced' in data:lines.append(f'Artwork icons written: {data["icons_replaced"]}')
