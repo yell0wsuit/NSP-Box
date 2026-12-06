@@ -39,6 +39,37 @@ class NupTests(unittest.TestCase):
             out=self.root/f'level{level}';nf.extract(path,out)
             for p in self.game.rglob('*'):
                 if p.is_file() and p.name!='.listing':self.assertEqual(p.read_bytes(),(out/'base'/p.relative_to(self.game)).read_bytes())
+    def test_inspector_programs_platform_and_nested_npdm(self):
+        def npdm(pid,signature_area):
+            data=bytearray(0x100+signature_area+0x40)
+            data[:4]=b'META'
+            struct.pack_into('<IIII',data,0x70,0x80,0x80,0x100,signature_area+0x40)
+            data[0x80:0x84]=b'ACI0';struct.pack_into('<Q',data,0x90,pid)
+            data[0x100+signature_area:0x104+signature_area]=b'ACID'
+            return bytes(data)
+        path=self.root/'platforms.nup'
+        nx=0x0100111122220000;ounce=0x0400111122220001
+        base=nf.Package(nx,0,0,{'exefs/main.npdm':nf.Source.data(npdm(nx,0x200)),
+            'romfs/asset':nf.Source.data(b'asset')})
+        update=nf.Package(nx,1,1,{'exefs/main.npdm':nf.Source.data(npdm(ounce,0x300)),
+            'nested/main.npdm':nf.Source.data(b'broken')})
+        addon=nf.Package(nx+0x1001,0,2,{'romfs/data':nf.Source.data(b'dlc')})
+        nf.pack([base,update,addon],path)
+        with patch.object(nf.Archive,'verify',side_effect=AssertionError('Full verification during inspect')):
+            result=nt.inspect(path)
+        b,u,d=result['packages_info']
+        self.assertFalse(result['verified'])
+        self.assertEqual(b['programs'][0]['platform'],'Switch')
+        self.assertEqual(b['programs'][0]['program_id'],f'{nx:016X}')
+        found={p['path']:p for p in u['programs']}
+        self.assertEqual(found['exefs/main.npdm']['platform'],'Switch 2')
+        self.assertEqual(found['exefs/main.npdm']['program_id'],f'{ounce:016X}')
+        self.assertTrue(found['exefs/main.npdm']['title_id_differs'])
+        self.assertIn('error',found['nested/main.npdm'])
+        self.assertEqual(d['programs'],[])
+        self.assertEqual(nt.npdm_platform(bytes(0x100)),'Unknown')
+        self.assertEqual(nt.npdm_platform(npdm(nx,0x300)),'Switch 2')
+
     def test_threshold_uses_strict_greater_than(self):
         packages=nt.discover(self.game)
         with patch.object(nf,'LARGE_FILE',100000):

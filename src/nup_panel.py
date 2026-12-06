@@ -360,7 +360,19 @@ class NupPanel(AmbientFrame):
         self.worker(call,'done')
     def show_report(self,data):
         lines=[]
-        for p in data.get('packages_info',[]):lines.append(f'{p["index"]+1}. {p["kind"].upper()}  ·  {p["title_id"]}\n    Version {p["version"]:,}  ·  {p["files"]:,} files'+(('  ·  '+p['title']) if p.get('title') else ''))
+        for p in data.get('packages_info',[]):
+            lines.append(f'{p["index"]+1}. {p["kind"].upper()}  ·  {p["title_id"]}\n    Version {p["version"]:,}  ·  {p["files"]:,} files'+(('  ·  '+p['title']) if p.get('title') else ''))
+            if 'programs' not in p:continue
+            if not p['programs']:
+                lines.append('    Program: no main.npdm found')
+            for program in p['programs']:
+                lines.append('    NPDM: '+program['path'])
+                if 'error' in program:
+                    lines.append('    NPDM inspection error: '+program['error']);continue
+                lines.append(f'    Program ID: {program["program_id"]}  ·  ID prefix: {program["id_platform"]}')
+                lines.append('    NPDM platform: '+program['platform']+' (ACID layout)')
+                if program.get('title_id_differs'):lines.append('    Program ID differs from package Title ID.')
+                if program.get('warning'):lines.append('    Warning: '+program['warning'])
         for key,label in (('uncompressed','Original file bytes'),('stored','Unique stored extents'),('archive_size','Archive size'),('size','Output size'),('source_size','Original file bytes'),('saved_bytes','Bytes saved')):
             if key in data:lines.append(f'{label}: {data[key]:,} bytes ({data[key]/1024**2:.2f} MiB)')
         if 'compressed_files' in data:lines.append(f'Compressed: {data["compressed_files"]:,}  ·  Raw: {data["raw_files"]:,}  ·  Unique extents: {data["unique_extents"]:,}')
